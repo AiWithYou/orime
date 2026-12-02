@@ -42,3 +42,9 @@ Family changes select only installed model patches and LoRAs. The workflow picke
 Local requests reject Host values containing a password, a non-root path, a query, or a fragment. Draft IDs include a monotonic sequence suffix and local job/draft writes use atomic temp-file replacement.
 
 Canvas displays a live scaled brush cursor ring, supports Ctrl+wheel zoom (clamped to 25%–400%), highlights drag-and-drop targets, shows the active image resolution, and offers an undoable clear-mask action. Settings and Image Tools modals close on Escape or backdrop click, and history displays status badges with an explicit empty state.
+
+## Image to SVG
+
+Paste an image with Ctrl+V on the canvas or choose “SVGに変換” on a raster result. Generate with Unlimited-SVG to convert the entire input, including source transparency. Brush controls are hidden for this whole-image operation. This recipe bypasses painted-mask compositing, LoRAs and output scaling. Numeric COMBO widgets retain their numeric values when edited in Canvas.
+
+SVG results use an img element with white, checkerboard and black backgrounds. The preview can display and copy the source as plain text or save the SVG. The proxy forwards Sec-Fetch-Dest and preserves the upstream Vary, Cache-Control, X-Content-Type-Options and Content-Disposition headers. A patched ComfyUI serves SVG as an image for image requests and as an attachment for navigation and source fetches.

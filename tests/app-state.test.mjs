@@ -16,7 +16,11 @@ const flush = async () => {
   for (let i = 0; i < 12; i++) await Promise.resolve();
 };
 
-async function createAppHarness({ api = async () => ({}) } = {}) {
+async function createAppHarness({
+  api = async () => ({}),
+  fetch = async () =>
+    new Response(new Blob(["<svg/>"], { type: "application/octet-stream" })),
+} = {}) {
   let source = await fs.readFile(new URL('frontend/main.jsx', root), 'utf8');
   const rootRender = /createRoot\(document[^\n]+\);\s*$/;
   const returnMain = /  return \(\r?\n    <main>/;
@@ -26,12 +30,12 @@ async function createAppHarness({ api = async () => ({}) } = {}) {
   source = source.replace(
     returnMain,
     `  globalThis.__testApp = {
-      sync, switchMode, update, editControl, save, archive, restoreDraft, newRecipe, openImageTool,
+      convertToSvg, selectFamily, adopt, sync, switchMode, update, editControl, save, archive, restoreDraft, newRecipe, openImageTool,
       setters: { setReady, setInfo, setCaps, setJobs, setSource, setMaskSource,
         setSettings, setActiveJob, setBusy, setMode, setCustom },
       refs: { workflow, bindings, bridge, canvas, dirty, changed,
         imageBindings },
-      values: { settings, mode, custom, jobs, busy, activeJob, error, message, source, maskSource }
+      values: { family, settings, mode, custom, jobs, busy, activeJob, error, message, source, maskSource }
     };
   return (
     <main>`,
@@ -71,6 +75,7 @@ async function createAppHarness({ api = async () => ({}) } = {}) {
     './ShutdownButton.jsx': () => null,
     './style.css': {},
     './api.mjs': {
+      ...(await import('../frontend/api.mjs')),
       api,
       async post(path, data) {
         posts.push([path, clone(data)]);
@@ -95,6 +100,10 @@ async function createAppHarness({ api = async () => ({}) } = {}) {
       return modules[name];
     },
     console,
+    fetch,
+    FileReader: class {
+      readAsDataURL(blob) { this.result = "data:" + blob.type; this.onload(); }
+    },
     localStorage: { getItem: () => null, setItem() {} },
     module: { exports: {} }, exports: {}, Set, structuredClone,
     crypto: globalThis.crypto,
@@ -425,4 +434,99 @@ test('invalid image tool schema does not replace the current graph or archive it
   await assert.rejects(app.openImageTool('canny',{}),/未導入/);
   assert.deepEqual(bridge.snapshot(),original);
   assert.equal(h.posts.length,0);
+});
+
+test("SVG result adoption restores image MIME", async () => {
+  const h = await createAppHarness();
+  await h.render().adopt({filename: "out.svg"});
+  assert.equal(h.render().values.source, "data:image/svg+xml");
+});
+
+for (const [loader, converter] of [["CLIPLoader", "UnlimitedSVG_ImageToSVG"], ["UnlimitedSVGLoader", "UnlimitedSVGImageToSVG"]]) {
+  test(`SVG canvas uses ${converter} and ignores painted masks`, async () => {
+    const h = await createAppHarness(), app = h.render();
+    app.refs.bridge.current = createFixtureBridge();
+    app.setters.setMaskSource("old-mask");
+    await app.selectFamily("unlimited-svg");
+    assert.equal(h.render().values.maskSource, null);
+    assert.equal(h.render().values.settings.maxTokens, 30000);
+    await assert.rejects(h.render().sync(), /画像/);
+    app.setters.setSource("source");
+    await assert.rejects(h.render().sync(), /ノード/);
+    app.refs.canvas.current.hasMask = () => true;
+    app.setters.setInfo({[loader]: {}, [converter]: {}, LoadImage: {}, SaveSVGNode: {}});
+    const snap = await h.render().sync();
+    assert.deepEqual(Object.values(snap.prompt).map(n => n.class_type).sort(),
+      [loader, converter, "SaveSVGNode", "LoadImage"].sort());
+    await h.render().sync();
+    assert.ok(h.uploads.every(u => u.blob.fixture === "image"));
+  });
+}
+
+test("converting a history image opens an SVG recipe in canvas and archives the old work", async () => {
+  const h = await createAppHarness();
+  const app = h.render();
+  app.setters.setMode("nodes");
+  await h.render().convertToSvg({filename: "source.png"});
+  const {values} = h.render();
+  assert.equal(values.mode, "canvas");
+  assert.equal(values.family, "unlimited-svg");
+  assert.ok(values.source);
+  assert.equal(h.posts[0][1].family, "sdxl");
+});
+
+test("compiled SVG recipe still requires an active source image on sync", async () => {
+  const h = await createAppHarness();
+  let app = h.render();
+  app.refs.bridge.current = createFixtureBridge();
+  await app.selectFamily("unlimited-svg");
+  app = h.render();
+  app.setters.setSource("source");
+  app.setters.setInfo({
+    CLIPLoader: {},
+    UnlimitedSVG_ImageToSVG: {},
+    LoadImage: {},
+    SaveSVGNode: {},
+  });
+  await h.render().sync();
+  app = h.render();
+  assert.equal(app.refs.dirty.current, false);
+  app.setters.setSource(null);
+  await assert.rejects(h.render().sync(), /画像/);
+});
+
+test("failed history fetch during convertToSvg preserves existing family, source, and workflow", async () => {
+  const h = await createAppHarness({
+    fetch: async () => new Response("Not Found", { status: 404 }),
+  });
+  const bridge = createFixtureBridge();
+  let app = attachBuiltRecipe(h, bridge);
+  app.setters.setSource("old-source");
+  const originalWorkflow = app.refs.workflow.current;
+  await assert.rejects(
+    h.render().convertToSvg({ filename: "missing.png" }),
+    /読み込めません/,
+  );
+  app = h.render();
+  assert.equal(app.values.family, "sdxl");
+  assert.equal(app.values.source, "old-source");
+  assert.equal(app.refs.workflow.current, originalWorkflow);
+  assert.equal(h.posts.length, 0);
+});
+
+test("opening nodes mode from unbuilt Unlimited-SVG without an image succeeds", async () => {
+  const h = await createAppHarness();
+  const bridge = createFixtureBridge();
+  let app = h.render();
+  app.refs.bridge.current = bridge;
+  await app.selectFamily("unlimited-svg");
+  h.render().update("clip", "unlimited_svg_bf16.safetensors");
+  await h.render().switchMode("nodes");
+  app = h.render();
+  assert.equal(app.values.mode, "nodes");
+  assert.equal(app.values.error, "");
+  assert.equal(
+    bridge.calls.some((call) => call.action === "load-api"),
+    false,
+  );
 });

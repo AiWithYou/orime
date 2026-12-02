@@ -378,7 +378,12 @@ async fn proxy(State(s): State<Arc<App>>, request: Request<Body>) -> Response {
         .request(parts.method, format!("{}{path}", s.upstream))
         .timeout(Duration::from_secs(120))
         .body(bytes);
-    for name in [header::CONTENT_TYPE, header::ACCEPT, header::RANGE] {
+    for name in [
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        header::RANGE,
+        header::HeaderName::from_static("sec-fetch-dest"),
+    ] {
         if let Some(v) = parts.headers.get(&name) {
             req = req.header(name, v);
         }
@@ -457,6 +462,8 @@ async fn proxy(State(s): State<Arc<App>>, request: Request<Body>) -> Response {
     for name in [
         header::CONTENT_TYPE,
         header::CACHE_CONTROL,
+        header::VARY,
+        header::CONTENT_DISPOSITION,
         header::CONTENT_RANGE,
         header::ACCEPT_RANGES,
     ] {

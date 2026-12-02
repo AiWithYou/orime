@@ -17,6 +17,7 @@ Model weights are not bundled. Use the filenames reported by the connected Comfy
 
 | Family / Alias | Canonical Variant | Supported Modes | Default Loaders |
 | --- | --- | --- | --- |
+| `unlimited-svg`, `unlimited_svg`, `unlimitedsvg` | `unlimited-svg` | Image to SVG | `CLIPLoader` or `UnlimitedSVGLoader` |
 | `sdxl` | `sdxl` | `t2i`, `img2img`, `inpaint` | `CheckpointLoaderSimple` (+ optional `VAELoader`) |
 | `anima`, `anima-base-v1`, `anima-base`, `anima-base-v1.0` | `anima-base-v1` | `t2i`, `inpaint` (LLLite mask patch) | `UNETLoader` + `CLIPLoader` (`type: "stable_diffusion"`) + `VAELoader` (or `CheckpointLoaderSimple` via `checkpoint`) |
 | `anima-preview`, `anima-preview3` | `anima-preview` | `t2i` only | `UNETLoader` + `CLIPLoader` (`type: "stable_diffusion"`) + `VAELoader` (or `CheckpointLoaderSimple` via `checkpoint`) |
@@ -41,12 +42,12 @@ Family matching is case-insensitive and trims surrounding whitespace.
 | `scheduler` | `string` | Optional ComfyUI `KSampler` scheduler override. |
 | `checkpoint` | `string` | Checkpoint filename for `CheckpointLoaderSimple` (`sdxl`, or single-file `anima` override). Rejected for `minimax-h3-image` and `moss-image`. |
 | `unet` | `string` | Diffusion model filename for `UNETLoader` (`anima`, `minimax-h3-image`, `moss-image`). Rejected for `sdxl` and when combined with `checkpoint`. |
-| `clip` | `string` | Text encoder filename for `CLIPLoader` (`anima`, `minimax-h3-image`, `moss-image`). Rejected for `sdxl` and when combined with `checkpoint`. |
-| `vae` | `string` | VAE filename for `VAELoader`. Supported across all families (optional override on `sdxl`). |
+| `clip` | `string` | Text encoder filename (also selects the Unlimited-SVG model for either backend). Used by `CLIPLoader` (`anima`, `minimax-h3-image`, `moss-image`). Rejected for `sdxl` and when combined with `checkpoint`. |
+| `vae` | `string` | VAE filename for `VAELoader`. Supported across diffusion families (optional override on `sdxl`). |
 | `lora` | `string` | Optional edit LoRA filename override for `moss-image` edit mode (`LoraLoaderModelOnly`). |
 | `modelPatch` | `string` | Optional LLLite model patch filename override for `anima-base-v1` inpainting (`ModelPatchLoader`). |
 | `image` | `string` | Input image filename (for `LoadImage`) to enter `img2img` / `edit` / `inpaint` mode. |
-| `mask` | `boolean \| string` | Mask flag (`true` to use the input image's alpha channel via `LoadImage` output slot `1`, or a separate mask image filename string). Throws an `Error` if truthy without `image` or on any family/variant that does not wire mask inpainting (`anima-preview`, `minimax-h3-image`, `moss-image`). |
+| `mask` | `boolean \| string` | Mask flag (`true` to use the input image's alpha channel via `LoadImage` output slot `1`, or a separate mask image filename string). Throws an `Error` if truthy without `image` or on any family/variant that does not wire mask inpainting (`anima-preview`, `minimax-h3-image`, `moss-image`, `unlimited-svg`). |
 
 ## Family Specifications and Defaults
 
@@ -102,6 +103,12 @@ Family matching is case-insensitive and trims surrounding whitespace.
   - Base/SFT checkpoints do not natively accept reference images on their own; image editing requires an edit LoRA (e.g. `moss_image_edit_lora_rank_64_bf16.safetensors`) and `TextEncodeMOSSImageEdit` (ComfyUI >= 0.43.0).
   - `TextEncodeMOSSImageEdit` has no `mask` input; passing `mask` throws an explicit `Error`.
 
+### Unlimited-SVG
+
+Supply an `image` filename. The converter uses both LoadImage outputs: RGB from slot 0 and the source transparency from slot 1 for white compositing. A separate painted mask, checkpoint, UNet, VAE, LoRA or model patch raises an error. SaveSVGNode writes the SVG with the prefix `svg/orime_unlimited_svg`.
+
+Canvas detects the installed converter from ComfyUI. Backend `nynxz` (preferred) uses CLIPLoader and UnlimitedSVG_ImageToSVG with the default prompt `<image> SVG:`. API callers can override it with a nonempty `prompt`. Its resolution choices are 2048, 1280 and 1024, with optional aspect cropping and automatic SVG closing. Backend `jtydhr88` pairs UnlimitedSVGLoader with UnlimitedSVGImageToSVG. Both accept a clip filename, temperature, token limit (default 30000) and seed. Unsupported backends and invalid numeric settings raise errors. [Model card](https://huggingface.co/baidu/Unlimited-SVG) · [Nynxz](https://github.com/Nynxz/ComfyUI-UnlimitedSVG) · [jtydhr88](https://github.com/jtydhr88/ComfyUI-UnlimitedSVG)
+
 ## Error Behavior
 
 `buildRecipe(family, settings)` throws descriptive `Error` instances instead of silently falling back when:
@@ -110,7 +117,7 @@ Family matching is case-insensitive and trims surrounding whitespace.
 - `width` or `height` violates the family's step alignment (`8` for SDXL/Anima, `16` for MOSS-Image, `32` for MiniMax-H3-Image).
 - `checkpoint` is passed to `minimax-h3-image` or `moss-image`, `unet`/`clip` is passed to `sdxl`, or `checkpoint` is combined with `unet`/`clip` on `anima`.
 - `image` is passed to `anima-preview` (T2I-only) or passed to `anima-base-v1` without `mask`.
-- `mask` is truthy without `image`, or passed to `anima-preview`, `minimax-h3-image`, or `moss-image`.
+- `mask` is truthy without `image`, or passed to `anima-preview`, `minimax-h3-image`, `moss-image`, or `unlimited-svg`.
 
 ## Official Comfy-Org Source References
 

@@ -64,3 +64,15 @@ test("clampZoom bounds canvas zoom between 25% and 400%", () => {
   assert.equal(clampZoom(5), 4);
   assert.equal(clampZoom(Number.NaN), 1);
 });
+
+test("SVG downloads regain their image MIME and numeric COMBOs retain their type", async () => {
+  const {isSvgImage, normalizeImageBlob, matchComboValue} = await import("../frontend/api.mjs");
+  const image = {filename: "art.SVG"};
+  assert.equal(isSvgImage(image), true);
+  assert.equal(isSvgImage({filename: "art.svg.png"}), false);
+  const bytes = new Blob(["<svg/>"], {type: "application/octet-stream"});
+  assert.equal(normalizeImageBlob(image, bytes).type, "image/svg+xml");
+  const png = new Blob([], {type: "image/png"});
+  assert.equal(normalizeImageBlob({filename: "pic.png"}, png), png);
+  assert.equal(matchComboValue([2048, 1280, 1024], "1280"), 1280);
+});

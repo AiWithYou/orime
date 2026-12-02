@@ -5,6 +5,7 @@ import {
   toolFields,
   buildImageTool,
   controlGroups,
+  labels,
   matchingControls,
 } from "../frontend/custom-tools.mjs";
 
@@ -126,4 +127,13 @@ test("changed output type or new required mask cannot silently build an incompat
   changed.CannyEdgePreprocessor.output = ["IMAGE"];
   changed.CannyEdgePreprocessor.input.required.mask = ["MASK"];
   assert.throws(() => buildImageTool("canny", changed, "in.png"), /mask/);
+});
+
+test("SVG converters share Japanese controls", () => {
+  const controls = ["UnlimitedSVG_ImageToSVG", "UnlimitedSVGImageToSVG"].map(type =>
+    ({key: type, type, input: "temperature"}));
+  assert.deepEqual(controlGroups(controls).map(g => [g.id, g.label, g.keys]),
+    [["svg", "SVG変換", controls.map(c => c.key)]]);
+  assert.match(labels.temperature, /温度/);
+  for (const k of ["max_tokens", "max_length"]) assert.equal(labels[k], "最大トークン数");
 });

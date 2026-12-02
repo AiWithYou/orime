@@ -1,3 +1,4 @@
+import { matchComboValue } from "./api.mjs";
 import React, { useState } from "react";
 import { imageTools, toolFields } from "./custom-tools.mjs";
 
@@ -108,7 +109,10 @@ export default function ImageTools({
                     aria-label={f.label}
                     value={values[f.key] ?? f.value}
                     onChange={(e) =>
-                      setValues((v) => ({ ...v, [f.key]: e.target.value }))
+                      setValues((v) => ({
+                        ...v,
+                        [f.key]: matchComboValue(f.choices, e.target.value),
+                      }))
                     }
                   >
                     {f.choices.map((v) => (

@@ -15,6 +15,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RECIPES_PATH = path.resolve(__dirname, "../adapters/recipes.mjs");
 
 const ALL_FAMILY_KEYS = [
+  "unlimited-svg", "unlimited_svg", "unlimitedsvg",
   "sdxl",
   "anima",
   "anima-base-v1",
@@ -842,4 +843,43 @@ test("explicit errors on unsupported features, masks, unknown families, and inva
   assert.throws(() => buildRecipe("sdxl", { denoise: 1.5 }), /denoise/i);
   assert.throws(() => buildRecipe("sdxl", { seed: -1 }), /seed/i);
   assert.throws(() => buildRecipe("sdxl", { seed: 1.25 }), /seed/i);
+});
+
+for (const [backend, converter, loader, filename] of [
+  ["nynxz", "UnlimitedSVG_ImageToSVG", "CLIPLoader", "unlimited_svg_bf16.safetensors"],
+  ["jtydhr88", "UnlimitedSVGImageToSVG", "UnlimitedSVGLoader", "unlimited_svg.safetensors"],
+]) {
+  test(`Unlimited-SVG ${backend} builds a connected SVG workflow`, () => {
+    for (const custom of [false, true]) {
+      const options = {image: "source.png", backend, prompt: "", ...(custom && {
+        prompt: "<image> SVG: diagram", clip: "custom.safetensors", temperature: 0.65, maxTokens: 500, seed: 24,
+        imageSize: 1280, autoCloseSvg: false, cropToAspect: true,
+      })};
+      const graph = buildRecipe("unlimited-svg", options);
+      assertValidPromptGraph(graph, "unlimited-svg", options);
+      const load = findSingleNode(graph, "LoadImage");
+      const model = findSingleNode(graph, loader);
+      const conv = findSingleNode(graph, converter);
+      const nynxz = backend === "nynxz";
+      assert.equal(load.inputs.image, options.image);
+      assert.equal(model.inputs[nynxz ? "clip_name" : "model_name"], options.clip ?? filename);
+      assert.deepEqual(conv.inputs, {
+        image: [load.id, 0], mask: [load.id, 1], [nynxz ? "model" : "clip"]: [model.id, 0],
+        temperature: options.temperature ?? 0, seed: options.seed ?? 0,
+        [nynxz ? "max_tokens" : "max_length"]: options.maxTokens ?? 30000,
+        ...(nynxz && { prompt: options.prompt || "<image> SVG:", image_size: options.imageSize ?? 2048,
+          auto_close_svg: options.autoCloseSvg ?? true, crop_to_aspect: options.cropToAspect ?? false,
+          top_p: 1, top_k: 0, repetition_penalty: 1, no_repeat_ngram_size: 0 }),
+      });
+      assert.deepEqual(findSingleNode(graph, "SaveSVGNode").inputs, {
+        svg: [conv.id, 0], filename_prefix: "svg/orime_unlimited_svg",
+      });
+    }
+  });
+}
+test("Unlimited-SVG rejects incompatible inputs and invalid generation settings", () => {
+  for (const [key, value] of Object.entries({image: "", mask: true, checkpoint: "a", unet: "a",
+    vae: "a", lora: "a", modelPatch: "a", temperature: 2.1, maxTokens: 63, imageSize: 512, backend: "other"})) {
+    assert.throws(() => buildRecipe("unlimited-svg", {image: "a.png", [key]: value}), new RegExp(key, "i"));
+  }
 });

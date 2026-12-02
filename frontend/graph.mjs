@@ -92,9 +92,25 @@ export function recipeBindings(prompt) {
     sampler_name: "sampler_name",
     scheduler: "scheduler",
   };
+  const svgKeys = {
+    temperature: "temperature",
+    max_tokens: "maxTokens",
+    max_length: "maxTokens",
+    image_size: "imageSize",
+    auto_close_svg: "autoCloseSvg",
+    crop_to_aspect: "cropToAspect",
+  };
   for (const [id, n] of Object.entries(prompt))
     for (const [input, value] of Object.entries(n.inputs)) {
       let key = keys[input];
+      if (
+        ["UnlimitedSVG_ImageToSVG", "UnlimitedSVGImageToSVG"].includes(
+          n.class_type,
+        )
+      )
+        key = svgKeys[input] ?? key;
+      if (n.class_type === "UnlimitedSVGLoader" && input === "model_name")
+        key = "clip";
       if (input === "text" || input === "prompt")
         key =
           id === positive ? "prompt" : id === negative ? "negative" : undefined;

@@ -132,3 +132,14 @@ test("only disconnected bindings are blocked; added nodes survive", () => {
   assert.deepEqual(r.values, { seed: 99 });
   assert.deepEqual(r.blocked, { steps: "ノードから制御中" });
 });
+
+test("SVG recipe controls round-trip without binding unrelated prompts or loaders", () => {
+  for (const backend of ["nynxz", "jtydhr88"]) {
+    const graph = buildRecipe("unlimited-svg", {image: "a.png", backend, clip: "a", seed: 34});
+    graph.extra = {class_type: "UpscaleModelLoader", inputs: {model_name: "upscale"}};
+    const {values, blocked} = inspectBindings(graph, recipeBindings(graph));
+    assert.deepEqual(values, {clip: "a", seed: 34, temperature: 0, maxTokens: 30000,
+      ...(backend === "nynxz" && {imageSize: 2048, autoCloseSvg: true, cropToAspect: false})});
+    assert.deepEqual(blocked, {});
+  }
+});

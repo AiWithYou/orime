@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { suggestModelFiles } from "../frontend/model-files.mjs";
+import { suggestModelFiles, detectUnlimitedSvgBackend } from "../frontend/model-files.mjs";
 const inventory = (unets, clips, vaes) => ({
   UNETLoader: { input: { required: { unet_name: [unets] } } },
   CLIPLoader: { input: { required: { clip_name: [clips] } } },
@@ -51,4 +51,24 @@ test("MOSS chooses native quantized filenames without confusing Forge exports", 
     suggestModelFiles("moss", info).unet,
     "moss_image_sft_int8_convrot.safetensors",
   );
+});
+
+test("Unlimited-SVG detects complete node sets and suggests only matching encoders", () => {
+  const info = {LoadImage: {}, SaveSVGNode: {}};
+  assert.equal(detectUnlimitedSvgBackend(info), null);
+  for (const [backend, loader, input, converter, name] of [
+    ["jtydhr88", "UnlimitedSVGLoader", "model_name", "UnlimitedSVGImageToSVG", "unlimited_svg.safetensors"],
+    ["nynxz", "CLIPLoader", "clip_name", "UnlimitedSVG_ImageToSVG", "unlimited_svg_bf16.safetensors"],
+  ]) {
+    info[converter] = {};
+    const choices = ["qwen3.5.safetensors"];
+    info[loader] = {input: {required: {[input]: [choices]}}};
+    assert.equal(detectUnlimitedSvgBackend(info), backend);
+    choices.push("unlimited_svg/qwen3.5.safetensors");
+    assert.deepEqual(suggestModelFiles("unlimited-svg", info), {});
+    choices.push("models/unlimited_svg_custom.safetensors");
+    assert.equal(suggestModelFiles("unlimited-svg", info).clip, "models/unlimited_svg_custom.safetensors");
+    choices.push(name);
+    assert.equal(suggestModelFiles("unlimited-svg", info).clip, name);
+  }
 });

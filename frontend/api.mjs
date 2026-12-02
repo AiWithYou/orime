@@ -95,3 +95,18 @@ export function createBridge(frame, onReady) {
     },
   };
 }
+
+export function isSvgImage(image) {
+  return /\.svg$/i.test(image?.filename ?? "");
+}
+
+export function normalizeImageBlob(image, blob) {
+  return isSvgImage(image) &&
+    (!blob.type || blob.type === "application/octet-stream")
+    ? blob.slice(0, blob.size, "image/svg+xml")
+    : blob;
+}
+
+export function matchComboValue(choices, value) {
+  return choices.find((choice) => String(choice) === value) ?? value;
+}

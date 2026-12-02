@@ -58,6 +58,12 @@ export const imageTools = [
   },
 ];
 export const labels = {
+  temperature: "温度",
+  max_tokens: "最大トークン数",
+  max_length: "最大トークン数",
+  image_size: "処理解像度",
+  crop_to_aspect: "元比率にトリミング",
+  auto_close_svg: "未完了SVG自動クローズ",
   resolution: "処理解像度",
   low_threshold: "輪郭・下限",
   high_threshold: "輪郭・上限",
@@ -191,6 +197,16 @@ export function buildImageTool(id, info, image, values = {}, mask) {
   return g;
 }
 const groups = [
+  {
+    id: "svg",
+    label: "SVG変換",
+    types: [
+      "UnlimitedSVG_ImageToSVG",
+      "UnlimitedSVGImageToSVG",
+      "UnlimitedSVGLoader",
+    ],
+    inputs: null,
+  },
   {
     id: "detail",
     label: "顔・部分補修",

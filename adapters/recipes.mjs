@@ -674,7 +674,64 @@ function createMossSpec(canonical, unet) {
 const MOSS_SFT_SPEC = createMossSpec('moss-image', 'moss_image_sft_int8_convrot.safetensors');
 const MOSS_BASE_SPEC = createMossSpec('moss-image-base', 'moss_image_base_int8_convrot.safetensors');
 
+const UNLIMITED_SVG_SPEC = {
+  capabilities: {
+    canonical: 'unlimited-svg',
+    modes: { t2i: false, img2img: false, edit: false, inpaint: false, imageToSvg: true },
+    supportsNegativePrompt: false,
+    supportsImageInput: true,
+    supportsMask: false,
+    loaderKind: 'text_encoder',
+    defaults: { temperature: 0, maxTokens: 30000, imageSize: 2048, autoCloseSvg: true, cropToAspect: false },
+    limitations: ['Requires an input image and a compatible Unlimited-SVG extension.'],
+  },
+  requiredNodes: ['LoadImage', 'SaveSVGNode', 'CLIPLoader', 'UnlimitedSVG_ImageToSVG', 'UnlimitedSVGLoader', 'UnlimitedSVGImageToSVG'],
+  build: buildUnlimitedSvgPrompt,
+};
+
+function buildUnlimitedSvgPrompt(spec, parsed) {
+  const { raw, image, clip } = parsed;
+  if (!image) throw Error('Unlimited-SVG requires an input image');
+  for (const key of ['checkpoint', 'unet', 'vae', 'lora', 'modelPatch']) {
+    if (parsed[key]) throw Error(`Unlimited-SVG does not support ${key}`);
+  }
+  const backend = raw.backend ?? 'nynxz';
+  if (!['nynxz', 'jtydhr88'].includes(backend)) throw Error('Invalid Unlimited-SVG backend');
+  const nynxz = backend === 'nynxz';
+  const defaults = spec.capabilities.defaults;
+  const temperature = readNumber(raw.temperature, 'temperature', { min: 0, max: 2, defaultValue: defaults.temperature });
+  const maxTokens = readInteger(raw.maxTokens, 'maxTokens', { min: nynxz ? 64 : 1, max: 32768, defaultValue: defaults.maxTokens });
+  const seed = readInteger(raw.seed, 'seed', { min: 0, max: Number.MAX_SAFE_INTEGER, defaultValue: 0 });
+  const imageSize = raw.imageSize ?? defaults.imageSize;
+  if (![2048, 1280, 1024].includes(imageSize)) throw Error('Invalid imageSize');
+  for (const key of ['autoCloseSvg', 'cropToAspect']) {
+    if (raw[key] !== undefined && typeof raw[key] !== 'boolean') throw Error(`${key} must be a boolean`);
+  }
+  const graph = createGraph();
+  const source = graph.add('LoadImage', { image });
+  const inputs = { image: [source, 0], mask: [source, 1], temperature, seed };
+  let converter;
+  if (nynxz) {
+    const model = graph.add('CLIPLoader', { clip_name: clip ?? 'unlimited_svg_bf16.safetensors', type: 'stable_diffusion', device: 'default' });
+    converter = graph.add('UnlimitedSVG_ImageToSVG', {
+      ...inputs, model: [model, 0], max_tokens: maxTokens, top_p: 1, top_k: 0,
+      repetition_penalty: 1, no_repeat_ngram_size: 0, image_size: imageSize,
+      prompt: parsed.promptText.trim() ? parsed.promptText : '<image> SVG:',
+      auto_close_svg: raw.autoCloseSvg ?? defaults.autoCloseSvg,
+      crop_to_aspect: raw.cropToAspect ?? defaults.cropToAspect,
+    });
+  } else {
+    const model = graph.add('UnlimitedSVGLoader', { model_name: clip ?? 'unlimited_svg.safetensors' });
+    converter = graph.add('UnlimitedSVGImageToSVG', { ...inputs, clip: [model, 0], max_length: maxTokens });
+  }
+  graph.add('SaveSVGNode', { svg: [converter, 0], filename_prefix: 'svg/orime_unlimited_svg' });
+  return graph.prompt;
+}
+
 const FAMILY_SPECS = {
+  'unlimited-svg': UNLIMITED_SVG_SPEC,
+  unlimited_svg: UNLIMITED_SVG_SPEC,
+  unlimitedsvg: UNLIMITED_SVG_SPEC,
   sdxl: SDXL_SPEC,
   anima: ANIMA_BASE_SPEC,
   'anima-base-v1': ANIMA_BASE_SPEC,

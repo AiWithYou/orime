@@ -14,7 +14,17 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import Canvas from "./Canvas.jsx";
-import { api, post, download, imageURL, upload, createBridge } from "./api.mjs";
+import {
+  api,
+  post,
+  download,
+  imageURL,
+  isSvgImage,
+  normalizeImageBlob,
+  matchComboValue,
+  upload,
+  createBridge,
+} from "./api.mjs";
 import {
   validatePrompt,
   inspectBindings,
@@ -34,7 +44,10 @@ import {
   editableImageBindings,
   recipeImageBindings,
 } from "./canvas-inputs.mjs";
-import { suggestModelFiles } from "./model-files.mjs";
+import {
+  detectUnlimitedSvgBackend,
+  suggestModelFiles,
+} from "./model-files.mjs";
 import { imageEditSettings, shortcutAction } from "./editor-controls.mjs";
 import { templateWithImage } from "./node-templates.mjs";
 import {
@@ -54,9 +67,15 @@ const families = [
   ["anima", "Anima Base v1"],
   ["anima-preview", "Anima Preview"],
   ["minimax-h3", "MiniMax H3 / P-H3"],
+  ["unlimited-svg", "Unlimited-SVG (SVG変換)"],
   ["moss", "MOSS Image"],
 ];
 const initial = {
+  temperature: 0,
+  maxTokens: 30000,
+  imageSize: 2048,
+  autoCloseSvg: true,
+  cropToAspect: false,
   prompt: "",
   negative: "",
   width: 1024,
@@ -144,6 +163,8 @@ function App({ onShutdown } = {}) {
   const [controls, setControls] = useState([]),
     [pins, setPins] = useState([]),
     [drafts, setDrafts] = useState([]);
+  const svgRecipe = family === "unlimited-svg" && !custom;
+  const svgBackend = detectUnlimitedSvgBackend(info);
   const update = (key, value) => {
     changed.current.add(key);
     setSettings((s) => ({ ...s, [key]: value }));
@@ -402,7 +423,7 @@ function App({ onShutdown } = {}) {
         await canvas.current.imageBlob(false),
         "draft-" + crypto.randomUUID() + ".png",
       );
-      if (canvas.current.hasMask())
+      if (!svgRecipe && canvas.current.hasMask())
         canvasMask = await upload(
           await canvas.current.imageBlob(true),
           "draft-mask-" + crypto.randomUUID() + ".png",
@@ -505,19 +526,23 @@ function App({ onShutdown } = {}) {
   async function selectFamily(value) {
     try {
       await archive();
+      const url = "/canvas-api/recipes.mjs";
+      const m = await import(/* @vite-ignore */ url);
       setFamily(value);
+      if (value === "unlimited-svg") {
+        setMaskSource(null);
+        canvas.current?.clearMask?.();
+      }
       dirty.current = true;
       setCustom(false);
       clearBindings();
       workflow.current = null;
-      const url = "/canvas-api/recipes.mjs";
-      const m = await import(/* @vite-ignore */ url);
       const c = m.recipeCapabilities[value];
       setCaps(c);
       setSettings((s) => {
         const next = {
           ...initial,
-          prompt: s.prompt,
+          prompt: value === "unlimited-svg" ? "" : s.prompt,
           negative: c.supportsNegativePrompt ? s.negative : "",
           ...c.defaults,
           checkpoint: "",
@@ -532,6 +557,7 @@ function App({ onShutdown } = {}) {
         return source ? imageEditSettings(next, c.defaults) : next;
       });
       setExtras({ loras: [], scale: 1, upscaler: "" });
+      return true;
     } catch (e) {
       fail(e);
     }
@@ -540,6 +566,12 @@ function App({ onShutdown } = {}) {
     if (!ready)
       throw Error(
         "ComfyUIのノード画面を読み込み中です。しばらくお待ちください。",
+      );
+    if (svgRecipe && !source)
+      throw Error("SVGに変換する画像を読み込んでください。");
+    if (dirty.current && svgRecipe && !svgBackend)
+      throw Error(
+        "ComfyUI-UnlimitedSVGの変換ノードとSaveSVGNodeが必要です。",
       );
     if (source && !dirty.current && uploadImages) {
       const current = await bridge.current.call("snapshot");
@@ -553,7 +585,7 @@ function App({ onShutdown } = {}) {
         throw Error(
           "このグラフの画像入力は未指定です。画像を使う新しいレシピを作成するか、ノード画面で指定してください。",
         );
-      if (canvas.current.hasMask() && !canWriteMask)
+      if (!svgRecipe && canvas.current.hasMask() && !canWriteMask)
         throw Error(
           "このレシピにはマスク処理がありません。「新規レシピ」で現在のグラフを保存すると、マスクを組み込めます。",
         );
@@ -588,7 +620,7 @@ function App({ onShutdown } = {}) {
           await canvas.current.imageBlob(false),
           "canvas-" + crypto.randomUUID() + ".png",
         );
-        if (canvas.current.hasMask()) {
+        if (!svgRecipe && canvas.current.hasMask()) {
           maskFile = await upload(
             await canvas.current.imageBlob(true),
             "mask-" + crypto.randomUUID() + ".png",
@@ -598,8 +630,13 @@ function App({ onShutdown } = {}) {
       }
       const recipeURL = "/canvas-api/recipes.mjs";
       const { buildRecipe } = await import(/* @vite-ignore */ recipeURL);
-      const basePrompt = buildRecipe(family, s);
-      let prompt = augmentRecipe(basePrompt, extras, family);
+      const basePrompt = buildRecipe(
+        family,
+        svgRecipe ? { ...s, backend: svgBackend } : s,
+      );
+      let prompt = svgRecipe
+        ? basePrompt
+        : augmentRecipe(basePrompt, extras, family);
       if (maskFile)
         prompt = compositeMasked(prompt, {
           image: s.image,
@@ -641,7 +678,8 @@ function App({ onShutdown } = {}) {
           settings.clip ||
           settings.vae ||
           changed.current.size;
-        if (workflow.current || hasDraft) await sync();
+        if ((!svgRecipe || source) && (workflow.current || hasDraft))
+          await sync();
         setMode("nodes");
       } else {
         if (!ready) {
@@ -784,37 +822,71 @@ function App({ onShutdown } = {}) {
       fail(e);
     }
   }
-  function newSource(value) {
+  function newSource(value, applyEditDefaults = true) {
     setMaskSource(null);
     setSourceSize(null);
     setSource(value);
     if (!workflow.current) {
-      if (value && !source)
+      if (applyEditDefaults && value && !source)
         setSettings((s) => imageEditSettings(s, caps?.defaults));
       dirty.current = true;
       setCustom(false);
     }
   }
-  async function adopt(image) {
+  async function fetchImageData(image) {
     const response = await fetch(imageURL(image));
     if (!response.ok)
       throw Error("画像を読み込めません。保存先を確認してください。");
-    const blob = await response.blob();
+    const blob = normalizeImageBlob(image, await response.blob());
     const data = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
       reader.onerror = () => reject(Error("画像を読み込めませんでした"));
       reader.readAsDataURL(blob);
     });
-    newSource(data);
+    if (typeof Image === "function") {
+      await new Promise((resolve, reject) => {
+        const probe = new Image();
+        probe.onload = () => {
+          if (probe.width < 1 || probe.height < 1)
+            reject(Error("画像の幅と高さは1ピクセル以上にしてください。"));
+          else if (probe.width * probe.height > 21_000_000)
+            reject(Error("編集画像は21MP以下にしてください。"));
+          else resolve();
+        };
+        probe.onerror = () =>
+          reject(
+            Error(
+              "画像を読み込めませんでした。PNG・JPEGなどの画像を選んでください。",
+            ),
+          );
+        probe.src = data;
+      });
+    }
+    return data;
+  }
+  async function adopt(image, applyEditDefaults = true) {
+    const data = await fetchImageData(image);
+    newSource(data, applyEditDefaults);
     setCompare(false);
     setShowHistory(false);
+  }
+  async function convertToSvg(image) {
+    const data = await fetchImageData(image);
+    if (!(await selectFamily("unlimited-svg")))
+      throw Error("SVG変換レシピに切り替えられませんでした。");
+    newSource(data, false);
+    setCompare(false);
+    setShowHistory(false);
+    setMode("canvas");
   }
   const modelOptions = (type, input) => inputChoices(info, type, input);
   const selections = [
     ["checkpoint", "チェックポイント", "CheckpointLoaderSimple", "ckpt_name"],
     ["unet", "生成モデル", "UNETLoader", "unet_name"],
-    ["clip", "テキストエンコーダー", "CLIPLoader", "clip_name"],
+    svgRecipe && svgBackend === "jtydhr88"
+      ? ["clip", "SVG変換モデル", "UnlimitedSVGLoader", "model_name"]
+      : ["clip", "テキストエンコーダー", "CLIPLoader", "clip_name"],
     ["vae", "VAE", "VAELoader", "vae_name"],
     ["modelPatch", "Anima マスク編集用パッチ", "ModelPatchLoader", "name"],
     ["lora", "MOSS 画像編集用LoRA", "LoraLoaderModelOnly", "lora_name"],
@@ -837,6 +909,11 @@ function App({ onShutdown } = {}) {
       event.preventDefault();
       if (action === "generate" && connected && ready && !busy) generate();
       if (action === "save" && ready && !busy) save();
+      if (
+        svgRecipe &&
+        ["brush", "erase", "undo", "smaller", "larger"].includes(action)
+      )
+        return;
       if (action === "brush" || action === "erase") setTool(action);
       if (action === "undo") canvas.current?.undo();
       if (action === "fit") canvas.current?.fit();
@@ -911,12 +988,14 @@ function App({ onShutdown } = {}) {
                   title={
                     settings.checkpoint ||
                     settings.unet ||
+                    settings.clip ||
                     "モデルファイルを選択"
                   }
                 >
                   <span>
                     {settings.checkpoint ||
                       settings.unet ||
+                      settings.clip ||
                       "モデルファイルを選択"}
                   </span>
                   <Settings size={14} />
@@ -934,161 +1013,273 @@ function App({ onShutdown } = {}) {
                 </button>
               </div>
             )}
-            <fieldset disabled={custom} hidden={custom}>
-              <label className="prompt-field">
-                プロンプト
-                <textarea
-                  disabled={!!blocked.prompt}
-                  value={settings.prompt}
-                  placeholder="生成したい画像の内容を入力…"
-                  onChange={(e) => update("prompt", e.target.value)}
-                />
-              </label>
-              {caps?.supportsNegativePrompt !== false && (
-                <details>
-                  <summary>ネガティブプロンプト</summary>
-                  <textarea
-                    disabled={!!blocked.negative}
-                    aria-label="ネガティブプロンプト"
-                    value={settings.negative}
-                    onChange={(e) => update("negative", e.target.value)}
-                  />
-                </details>
-              )}
-              <label className="field-row">
-                画像サイズ
-                <div className="two-inputs">
-                  <input
-                    aria-label="幅"
-                    disabled={
-                      !!blocked.width || (!!source && family === "sdxl")
-                    }
-                    type="number"
-                    min="64"
-                    max="8192"
-                    step="64"
-                    value={
-                      source && family === "sdxl" && sourceSize
-                        ? sourceSize[0]
-                        : settings.width
-                    }
-                    onChange={(e) => update("width", +e.target.value)}
-                  />
-                  <span>×</span>
-                  <input
-                    aria-label="高さ"
-                    disabled={
-                      !!blocked.height || (!!source && family === "sdxl")
-                    }
-                    type="number"
-                    min="64"
-                    max="8192"
-                    step="64"
-                    value={
-                      source && family === "sdxl" && sourceSize
-                        ? sourceSize[1]
-                        : settings.height
-                    }
-                    onChange={(e) => update("height", +e.target.value)}
-                  />
+            {svgRecipe && (
+              <fieldset>
+                {!source && <p>SVGに変換する画像を読み込んでください。</p>}
+                {connected && !svgBackend && (
+                  <div className="binding-note">
+                    ComfyUI-UnlimitedSVGとSaveSVGNodeを導入してください。
+                    <div className="svg-links">
+                      <a
+                        href="https://github.com/Nynxz/ComfyUI-UnlimitedSVG"
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Nynxz版 ↗
+                      </a>
+                      <a
+                        href="https://github.com/jtydhr88/ComfyUI-UnlimitedSVG"
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        jtydhr88版 ↗
+                      </a>
+                      <button
+                        onClick={() =>
+                          api("/object_info").then(setInfo).catch(fail)
+                        }
+                      >
+                        接続を更新
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div className="svg-presets">
+                  {[
+                    ["図表・CAD (0)", 0],
+                    ["写真・自然画 (0.6)", 0.6],
+                  ].map(([name, value]) => (
+                    <button
+                      key={value}
+                      disabled={!!blocked.temperature}
+                      onClick={() => update("temperature", value)}
+                    >
+                      {name}
+                    </button>
+                  ))}
                 </div>
-              </label>
-              <div className="parameter-pair">
                 <Field
-                  disabled={!!blocked.steps || custom}
-                  label="ステップ数"
-                  type="number"
-                  min="1"
-                  max="150"
-                  value={settings.steps}
-                  onChange={(v) => update("steps", v)}
-                />
-                <Field
-                  label="CFG"
+                  label="温度"
                   type="number"
                   min="0"
-                  max="30"
-                  step=".1"
-                  disabled={!!blocked.cfg || custom}
-                  value={settings.cfg}
-                  onChange={(v) => update("cfg", v)}
+                  max="2"
+                  step=".05"
+                  value={settings.temperature}
+                  disabled={!!blocked.temperature}
+                  onChange={(v) => update("temperature", v)}
                 />
-              </div>
-              <label className="field-row">
-                シード値
-                <div className="seed">
-                  <input
-                    aria-label="シード値"
-                    disabled={!!blocked.seed}
+                <Field
+                  label="最大トークン数"
+                  type="number"
+                  min={svgBackend === "jtydhr88" ? 1 : 64}
+                  max="32768"
+                  value={settings.maxTokens}
+                  disabled={!!blocked.maxTokens}
+                  onChange={(v) => update("maxTokens", v)}
+                />
+                <Field
+                  label="シード値"
+                  type="number"
+                  min="0"
+                  value={settings.seed}
+                  disabled={!!blocked.seed}
+                  onChange={(v) => update("seed", v)}
+                />
+                {svgBackend === "nynxz" && (
+                  <details>
+                    <summary>詳細設定</summary>
+                    <label className="field-row">
+                      処理解像度
+                      <select
+                        disabled={!!blocked.imageSize}
+                        value={settings.imageSize}
+                        onChange={(e) =>
+                          update("imageSize", Number(e.target.value))
+                        }
+                      >
+                        {[2048, 1280, 1024].map((size) => (
+                          <option key={size}>{size}</option>
+                        ))}
+                      </select>
+                    </label>
+                    {[
+                      ["cropToAspect", "元比率にトリミング"],
+                      ["autoCloseSvg", "未完了SVG自動クローズ"],
+                    ].map(([key, label]) => (
+                      <label key={key} className="field-row">
+                        {label}
+                        <input
+                          type="checkbox"
+                          checked={settings[key]}
+                          disabled={!!blocked[key]}
+                          onChange={(e) => update(key, e.target.checked)}
+                        />
+                      </label>
+                    ))}
+                  </details>
+                )}
+              </fieldset>
+            )}
+            {!custom && !svgRecipe && (
+              <fieldset>
+                <label className="prompt-field">
+                  プロンプト
+                  <textarea
+                    disabled={!!blocked.prompt}
+                    value={settings.prompt}
+                    placeholder="生成したい画像の内容を入力…"
+                    onChange={(e) => update("prompt", e.target.value)}
+                  />
+                </label>
+                {caps?.supportsNegativePrompt !== false && (
+                  <details>
+                    <summary>ネガティブプロンプト</summary>
+                    <textarea
+                      disabled={!!blocked.negative}
+                      aria-label="ネガティブプロンプト"
+                      value={settings.negative}
+                      onChange={(e) => update("negative", e.target.value)}
+                    />
+                  </details>
+                )}
+                <label className="field-row">
+                  画像サイズ
+                  <div className="two-inputs">
+                    <input
+                      aria-label="幅"
+                      disabled={
+                        !!blocked.width || (!!source && family === "sdxl")
+                      }
+                      type="number"
+                      min="64"
+                      max="8192"
+                      step="64"
+                      value={
+                        source && family === "sdxl" && sourceSize
+                          ? sourceSize[0]
+                          : settings.width
+                      }
+                      onChange={(e) => update("width", +e.target.value)}
+                    />
+                    <span>×</span>
+                    <input
+                      aria-label="高さ"
+                      disabled={
+                        !!blocked.height || (!!source && family === "sdxl")
+                      }
+                      type="number"
+                      min="64"
+                      max="8192"
+                      step="64"
+                      value={
+                        source && family === "sdxl" && sourceSize
+                          ? sourceSize[1]
+                          : settings.height
+                      }
+                      onChange={(e) => update("height", +e.target.value)}
+                    />
+                  </div>
+                </label>
+                <div className="parameter-pair">
+                  <Field
+                    disabled={!!blocked.steps || custom}
+                    label="ステップ数"
+                    type="number"
+                    min="1"
+                    max="150"
+                    value={settings.steps}
+                    onChange={(v) => update("steps", v)}
+                  />
+                  <Field
+                    label="CFG"
                     type="number"
                     min="0"
-                    value={settings.seed}
-                    onChange={(e) => update("seed", +e.target.value)}
+                    max="30"
+                    step=".1"
+                    disabled={!!blocked.cfg || custom}
+                    value={settings.cfg}
+                    onChange={(v) => update("cfg", v)}
                   />
-                  <button
-                    disabled={!!blocked.seed}
-                    title="シードをランダムにする"
-                    onClick={() =>
-                      update("seed", Math.floor(Math.random() * 2 ** 32))
-                    }
-                  >
-                    <Dices size={19} />
-                  </button>
                 </div>
-              </label>
-              {source && family === "sdxl" && (
-                <Field
-                  disabled={!!blocked.denoise || custom}
-                  label="変更の強さ"
-                  type="number"
-                  min="0"
-                  max="1"
-                  step=".05"
-                  value={settings.denoise}
-                  onChange={(v) => update("denoise", v)}
-                />
-              )}
-              <details className="sampling-options">
-                <summary>
-                  サンプリング{" "}
-                  <small>
-                    {settings.sampler_name || caps?.defaults?.sampler_name}
-                  </small>
-                </summary>
-                {[
-                  ["sampler_name", "サンプラー"],
-                  ["scheduler", "スケジュール"],
-                ].map(([key, label]) => (
-                  <label className="field-row" key={key}>
-                    {label}
-                    <select
-                      disabled={!!blocked[key]}
-                      value={settings[key] || caps?.defaults?.[key] || ""}
-                      onChange={(e) => update(key, e.target.value)}
+                <label className="field-row">
+                  シード値
+                  <div className="seed">
+                    <input
+                      aria-label="シード値"
+                      disabled={!!blocked.seed}
+                      type="number"
+                      min="0"
+                      value={settings.seed}
+                      onChange={(e) => update("seed", +e.target.value)}
+                    />
+                    <button
+                      disabled={!!blocked.seed}
+                      title="シードをランダムにする"
+                      onClick={() =>
+                        update("seed", Math.floor(Math.random() * 2 ** 32))
+                      }
                     >
-                      {modelOptions("KSampler", key).map((v) => (
-                        <option key={v}>{v}</option>
-                      ))}
-                    </select>
-                  </label>
-                ))}
-              </details>
-              <button
-                className="extras-summary"
-                onClick={() => setDialog(true)}
-              >
-                LoRA・拡大{" "}
-                <small>
-                  {extras.loras.filter((l) => l.name).length}件 · {extras.scale}
-                  ×{extras.upscaler ? " + 超解像" : ""}
-                </small>
-              </button>
-            </fieldset>
-            {source && !custom && caps?.supportsMask === false && (
-              <p className="binding-note">
-                塗った範囲は生成後に合成します。範囲外は元画像を保持します。
-              </p>
+                      <Dices size={19} />
+                    </button>
+                  </div>
+                </label>
+                {source && family === "sdxl" && (
+                  <Field
+                    disabled={!!blocked.denoise || custom}
+                    label="変更の強さ"
+                    type="number"
+                    min="0"
+                    max="1"
+                    step=".05"
+                    value={settings.denoise}
+                    onChange={(v) => update("denoise", v)}
+                  />
+                )}
+                <details className="sampling-options">
+                  <summary>
+                    サンプリング{" "}
+                    <small>
+                      {settings.sampler_name || caps?.defaults?.sampler_name}
+                    </small>
+                  </summary>
+                  {[
+                    ["sampler_name", "サンプラー"],
+                    ["scheduler", "スケジュール"],
+                  ].map(([key, label]) => (
+                    <label className="field-row" key={key}>
+                      {label}
+                      <select
+                        disabled={!!blocked[key]}
+                        value={settings[key] || caps?.defaults?.[key] || ""}
+                        onChange={(e) => update(key, e.target.value)}
+                      >
+                        {modelOptions("KSampler", key).map((v) => (
+                          <option key={v}>{v}</option>
+                        ))}
+                      </select>
+                    </label>
+                  ))}
+                </details>
+                <button
+                  className="extras-summary"
+                  onClick={() => setDialog(true)}
+                >
+                  LoRA・拡大{" "}
+                  <small>
+                    {extras.loras.filter((l) => l.name).length}件 ·{" "}
+                    {extras.scale}×{extras.upscaler ? " + 超解像" : ""}
+                  </small>
+                </button>
+              </fieldset>
             )}
+            {source &&
+              !svgRecipe &&
+              !custom &&
+              caps?.supportsMask === false && (
+                <p className="binding-note">
+                  塗った範囲は生成後に合成します。範囲外は元画像を保持します。
+                </p>
+              )}
             {Object.keys(blocked).length > 0 && (
               <p className="binding-note">
                 {Object.entries(blocked)
@@ -1110,7 +1301,12 @@ function App({ onShutdown } = {}) {
                       ) : c.choices ? (
                         <select
                           value={c.value}
-                          onChange={(e) => editControl(c, e.target.value)}
+                          onChange={(e) =>
+                            editControl(
+                              c,
+                              matchComboValue(c.choices, e.target.value),
+                            )
+                          }
                         >
                           {c.choices.map((v) => (
                             <option key={v} value={v}>
@@ -1202,6 +1398,8 @@ function App({ onShutdown } = {}) {
         </aside>
         <Canvas
           ref={canvas}
+          maskEnabled={!svgRecipe}
+          pasteActive={mode === "canvas" && !dialog && !toolsOpen && !preview}
           source={source}
           maskSource={maskSource}
           onDimensions={setSourceSize}
@@ -1257,7 +1455,7 @@ function App({ onShutdown } = {}) {
               {(job.images || []).map((image, i) => (
                 <div key={i}>
                   <button
-                    className="thumb"
+                    className={isSvgImage(image) ? "thumb thumb-svg" : "thumb"}
                     title="生成結果を拡大"
                     onClick={() => setPreview(image)}
                   >
@@ -1271,7 +1469,7 @@ function App({ onShutdown } = {}) {
                       <Check size={15} />
                     </button>
                     <a
-                      title="画像を保存"
+                      title={isSvgImage(image) ? "SVGを保存" : "画像を保存"}
                       href={imageURL(image)}
                       download={image.filename}
                     >
@@ -1340,9 +1538,11 @@ function App({ onShutdown } = {}) {
       </footer>
       {preview && (
         <ResultPreview
+          key={imageURL(preview)}
           image={preview}
           onClose={() => setPreview(null)}
           onAdopt={adopt}
+          onConvertToSvg={convertToSvg}
         />
       )}
       {dialog && (
@@ -1362,13 +1562,15 @@ function App({ onShutdown } = {}) {
             <fieldset disabled={!!workflow.current && !dirty.current}>
               {selections
                 .filter(([key]) =>
-                  key === "modelPatch"
-                    ? family === "anima"
-                    : key === "lora"
-                      ? family === "moss"
-                      : family === "sdxl"
-                        ? key === "checkpoint"
-                        : key !== "checkpoint",
+                  svgRecipe
+                    ? key === "clip"
+                    : key === "modelPatch"
+                      ? family === "anima"
+                      : key === "lora"
+                        ? family === "moss"
+                        : family === "sdxl"
+                          ? key === "checkpoint"
+                          : key !== "checkpoint",
                 )
                 .map(([key, label, type, input]) => (
                   <label key={key}>
@@ -1388,106 +1590,108 @@ function App({ onShutdown } = {}) {
                   </label>
                 ))}
             </fieldset>
-            <details>
-              <summary>追加LoRA・拡大</summary>
-              <p>
-                新しいレシピに適用します。編集済みのグラフではノード入力から調整してください。
-              </p>
-              <fieldset disabled={!!workflow.current && !dirty.current}>
-                {extras.loras.map((l, i) => (
-                  <div className="lora-row" key={i}>
-                    <select
-                      aria-label={`LoRA ${i + 1}`}
-                      value={l.name}
-                      onChange={(e) => {
-                        setExtras((x) => ({
-                          ...x,
-                          loras: x.loras.map((v, j) =>
-                            i === j ? { ...v, name: e.target.value } : v,
-                          ),
-                        }));
-                        dirty.current = true;
-                      }}
-                    >
-                      <option value="">LoRAを選択</option>
-                      {modelOptions("LoraLoader", "lora_name").map((v) => (
-                        <option key={v}>{v}</option>
-                      ))}
-                    </select>
-                    <input
-                      aria-label={`LoRA ${i + 1} 強度`}
-                      type="number"
-                      step=".1"
-                      min="-10"
-                      max="10"
-                      value={l.strength}
-                      onChange={(e) => {
-                        setExtras((x) => ({
-                          ...x,
-                          loras: x.loras.map((v, j) =>
-                            i === j ? { ...v, strength: +e.target.value } : v,
-                          ),
-                        }));
-                        dirty.current = true;
-                      }}
-                    />
-                    <button
-                      title="LoRAを外す"
-                      onClick={() => {
-                        setExtras((x) => ({
-                          ...x,
-                          loras: x.loras.filter((_, j) => j !== i),
-                        }));
-                        dirty.current = true;
-                      }}
-                    >
-                      <X size={15} />
-                    </button>
-                  </div>
-                ))}
-                <button
-                  onClick={() =>
-                    setExtras((x) => ({
-                      ...x,
-                      loras: [...x.loras, { name: "", strength: 1 }],
-                    }))
-                  }
-                >
-                  LoRAを追加
-                </button>
-                <Field
-                  label={
-                    extras.upscaler ? "超解像後の追加倍率" : "出力の拡大倍率"
-                  }
-                  type="number"
-                  min="1"
-                  max="4"
-                  step=".5"
-                  value={extras.scale}
-                  onChange={(v) => {
-                    setExtras((x) => ({ ...x, scale: v }));
-                    dirty.current = true;
-                  }}
-                />
-                <label>
-                  超解像モデル
-                  <select
-                    value={extras.upscaler}
-                    onChange={(e) => {
-                      setExtras((x) => ({ ...x, upscaler: e.target.value }));
+            {!svgRecipe && (
+              <details>
+                <summary>追加LoRA・拡大</summary>
+                <p>
+                  新しいレシピに適用します。編集済みのグラフではノード入力から調整してください。
+                </p>
+                <fieldset disabled={!!workflow.current && !dirty.current}>
+                  {extras.loras.map((l, i) => (
+                    <div className="lora-row" key={i}>
+                      <select
+                        aria-label={`LoRA ${i + 1}`}
+                        value={l.name}
+                        onChange={(e) => {
+                          setExtras((x) => ({
+                            ...x,
+                            loras: x.loras.map((v, j) =>
+                              i === j ? { ...v, name: e.target.value } : v,
+                            ),
+                          }));
+                          dirty.current = true;
+                        }}
+                      >
+                        <option value="">LoRAを選択</option>
+                        {modelOptions("LoraLoader", "lora_name").map((v) => (
+                          <option key={v}>{v}</option>
+                        ))}
+                      </select>
+                      <input
+                        aria-label={`LoRA ${i + 1} 強度`}
+                        type="number"
+                        step=".1"
+                        min="-10"
+                        max="10"
+                        value={l.strength}
+                        onChange={(e) => {
+                          setExtras((x) => ({
+                            ...x,
+                            loras: x.loras.map((v, j) =>
+                              i === j ? { ...v, strength: +e.target.value } : v,
+                            ),
+                          }));
+                          dirty.current = true;
+                        }}
+                      />
+                      <button
+                        title="LoRAを外す"
+                        onClick={() => {
+                          setExtras((x) => ({
+                            ...x,
+                            loras: x.loras.filter((_, j) => j !== i),
+                          }));
+                          dirty.current = true;
+                        }}
+                      >
+                        <X size={15} />
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    onClick={() =>
+                      setExtras((x) => ({
+                        ...x,
+                        loras: [...x.loras, { name: "", strength: 1 }],
+                      }))
+                    }
+                  >
+                    LoRAを追加
+                  </button>
+                  <Field
+                    label={
+                      extras.upscaler ? "超解像後の追加倍率" : "出力の拡大倍率"
+                    }
+                    type="number"
+                    min="1"
+                    max="4"
+                    step=".5"
+                    value={extras.scale}
+                    onChange={(v) => {
+                      setExtras((x) => ({ ...x, scale: v }));
                       dirty.current = true;
                     }}
-                  >
-                    <option value="">使用しない</option>
-                    {modelOptions("UpscaleModelLoader", "model_name").map(
-                      (v) => (
-                        <option key={v}>{v}</option>
-                      ),
-                    )}
-                  </select>
-                </label>
-              </fieldset>
-            </details>
+                  />
+                  <label>
+                    超解像モデル
+                    <select
+                      value={extras.upscaler}
+                      onChange={(e) => {
+                        setExtras((x) => ({ ...x, upscaler: e.target.value }));
+                        dirty.current = true;
+                      }}
+                    >
+                      <option value="">使用しない</option>
+                      {modelOptions("UpscaleModelLoader", "model_name").map(
+                        (v) => (
+                          <option key={v}>{v}</option>
+                        ),
+                      )}
+                    </select>
+                  </label>
+                </fieldset>
+              </details>
+            )}
             <details>
               <summary>画像ツールのテンプレート</summary>
               <p>

@@ -25,6 +25,8 @@ import { clampZoom } from "./editor-controls.mjs";
 export default forwardRef(function Canvas(
   {
     source,
+    pasteActive,
+    maskEnabled = true,
     maskSource,
     onDimensions,
     onSource,
@@ -61,6 +63,11 @@ export default forwardRef(function Canvas(
     const image = new Image();
     image.onload = () => {
       if (!active) return;
+      if (image.width < 1 || image.height < 1) {
+        onSource(null);
+        onError(Error("画像の幅と高さは1ピクセル以上にしてください。"));
+        return;
+      }
       if (image.width * image.height > 21_000_000) {
         onSource(null);
         onError(Error("編集画像は21MP以下にしてください。"));
@@ -146,6 +153,33 @@ export default forwardRef(function Canvas(
     reader.onload = () => onSource(reader.result);
     reader.readAsDataURL(f);
   }
+  useEffect(() => {
+    if (!pasteActive) return;
+    function paste(event) {
+      const target = event.target;
+      if (
+        target?.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName)
+      )
+        return;
+      const file =
+        Array.from(event.clipboardData?.files ?? []).find((f) =>
+          f.type.startsWith("image/"),
+        ) ??
+        Array.from(event.clipboardData?.items ?? [])
+          .find(
+            (item) => item.kind === "file" && item.type.startsWith("image/"),
+          )
+          ?.getAsFile();
+      if (file) {
+        event.preventDefault();
+        load(file);
+      }
+    }
+    window.addEventListener("paste", paste);
+    return () => window.removeEventListener("paste", paste);
+  }, [pasteActive, onSource, onError]);
+
   function point(e) {
     const r = mask.current.getBoundingClientRect();
     return [
@@ -271,60 +305,64 @@ export default forwardRef(function Canvas(
             <span>画像を外す</span>
           </button>
         )}
-        <hr />
-        <button
-          className={tool === "brush" ? "selected" : ""}
-          title="選択ブラシ (B)"
-          aria-label="選択ブラシ"
-          aria-pressed={tool === "brush"}
-          onClick={() => setTool("brush")}
-        >
-          <Scan />
-          <span>
-            選択
-            <br />
-            ブラシ
-          </span>
-        </button>
-        <button
-          className={tool === "erase" ? "selected" : ""}
-          title="消去 (E)"
-          aria-label="消去"
-          aria-pressed={tool === "erase"}
-          onClick={() => setTool("erase")}
-        >
-          <Eraser />
-          <span>消去</span>
-        </button>
-        <button
-          title="マスクを隠す"
-          aria-label="マスクを隠す"
-          aria-pressed={compare}
-          className={compare ? "selected" : ""}
-          disabled={!source}
-          onClick={() => setCompare((value) => !value)}
-        >
-          {compare ? <EyeOff /> : <Eye />}
-          <span>マスク表示</span>
-        </button>
-        <hr />
-        <button
-          title="マスクを元に戻す (Ctrl+Z)"
-          aria-label="マスクを元に戻す"
-          onClick={undoMask}
-        >
-          <Undo2 />
-          <span>元に戻す</span>
-        </button>
-        <button
-          title="マスクを全消去"
-          aria-label="マスクを全消去"
-          disabled={!source || !painted}
-          onClick={clearMaskWithUndo}
-        >
-          <Trash2 />
-          <span>全消去</span>
-        </button>
+        {maskEnabled && (
+          <>
+            <hr />
+            <button
+              className={tool === "brush" ? "selected" : ""}
+              title="選択ブラシ (B)"
+              aria-label="選択ブラシ"
+              aria-pressed={tool === "brush"}
+              onClick={() => setTool("brush")}
+            >
+              <Scan />
+              <span>
+                選択
+                <br />
+                ブラシ
+              </span>
+            </button>
+            <button
+              className={tool === "erase" ? "selected" : ""}
+              title="消去 (E)"
+              aria-label="消去"
+              aria-pressed={tool === "erase"}
+              onClick={() => setTool("erase")}
+            >
+              <Eraser />
+              <span>消去</span>
+            </button>
+            <button
+              title="マスクを隠す"
+              aria-label="マスクを隠す"
+              aria-pressed={compare}
+              className={compare ? "selected" : ""}
+              disabled={!source}
+              onClick={() => setCompare((value) => !value)}
+            >
+              {compare ? <EyeOff /> : <Eye />}
+              <span>マスク表示</span>
+            </button>
+            <hr />
+            <button
+              title="マスクを元に戻す (Ctrl+Z)"
+              aria-label="マスクを元に戻す"
+              onClick={undoMask}
+            >
+              <Undo2 />
+              <span>元に戻す</span>
+            </button>
+            <button
+              title="マスクを全消去"
+              aria-label="マスクを全消去"
+              disabled={!source || !painted}
+              onClick={clearMaskWithUndo}
+            >
+              <Trash2 />
+              <span>全消去</span>
+            </button>
+          </>
+        )}
       </nav>
       <section
         className={"canvas-space" + (dragging ? " dragging" : "")}
@@ -369,8 +407,8 @@ export default forwardRef(function Canvas(
         {!source && (
           <button className="dropzone" onClick={() => file.current.click()}>
             <Download size={48} />
-            <strong>画像をドロップ</strong>
-            <span>またはプロンプトから描きはじめる</span>
+            <strong>画像をドロップ / Ctrl+Vで貼り付け</strong>
+            {maskEnabled && <span>またはプロンプトから描きはじめる</span>}
           </button>
         )}
         <div
@@ -384,7 +422,10 @@ export default forwardRef(function Canvas(
           <canvas ref={base} />
           <canvas
             className="mask"
-            style={{ opacity: compare ? 0 : 0.55 }}
+            style={{
+              opacity: compare || !maskEnabled ? 0 : 0.55,
+              pointerEvents: maskEnabled ? "auto" : "none",
+            }}
             ref={mask}
             onPointerDown={(e) => {
               updateCursor(e);
@@ -398,18 +439,21 @@ export default forwardRef(function Canvas(
             onPointerCancel={finishStroke}
             onPointerLeave={() => setCursor(null)}
           />
-          {cursor && source && ["brush", "erase"].includes(tool) && (
-            <div
-              className={"brush-cursor " + tool}
-              aria-hidden="true"
-              style={{
-                left: cursor.x,
-                top: cursor.y,
-                width: Math.max(4, brush * fit * zoom),
-                height: Math.max(4, brush * fit * zoom),
-              }}
-            />
-          )}
+          {maskEnabled &&
+            cursor &&
+            source &&
+            ["brush", "erase"].includes(tool) && (
+              <div
+                className={"brush-cursor " + tool}
+                aria-hidden="true"
+                style={{
+                  left: cursor.x,
+                  top: cursor.y,
+                  width: Math.max(4, brush * fit * zoom),
+                  height: Math.max(4, brush * fit * zoom),
+                }}
+              />
+            )}
         </div>
         <div className="zoom">
           {source && (
@@ -417,7 +461,7 @@ export default forwardRef(function Canvas(
               {size[0]}×{size[1]}
             </span>
           )}
-          {source && (
+          {maskEnabled && source && (
             <div className="brush-controls">
               <span>ブラシ</span>
               <input

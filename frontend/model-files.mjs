@@ -1,5 +1,27 @@
 import { inputChoices } from "./graph.mjs";
+export function detectUnlimitedSvgBackend(info) {
+  if (!info?.LoadImage || !info.SaveSVGNode) return null;
+  if (info.CLIPLoader && info.UnlimitedSVG_ImageToSVG) return "nynxz";
+  if (info.UnlimitedSVGLoader && info.UnlimitedSVGImageToSVG) return "jtydhr88";
+  return null;
+}
+
 export function suggestModelFiles(family, info) {
+  if (family === "unlimited-svg") {
+    const backend = detectUnlimitedSvgBackend(info);
+    if (!backend) return {};
+    const nynxz = backend === "nynxz";
+    const files = nynxz
+      ? inputChoices(info, "CLIPLoader", "clip_name")
+      : inputChoices(info, "UnlimitedSVGLoader", "model_name");
+    const preferred = nynxz
+      ? "unlimited_svg_bf16.safetensors"
+      : "unlimited_svg.safetensors";
+    const clip = files.includes(preferred)
+      ? preferred
+      : files.find((file) => /unlimited[-_]svg/i.test(file.split(/[\\/]/).pop()));
+    return clip ? { clip } : {};
+  }
   const picks = {};
   const choose = (key, type, input, names) => {
     const found = names.find((n) =>

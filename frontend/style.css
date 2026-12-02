@@ -1228,3 +1228,54 @@ select:focus {
     display: none;
   }
 }
+
+.svg-presets,
+.svg-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.svg-preview-frame,
+.svg-code {
+  width: min(740px, calc(100vw - 64px));
+  height: min(60dvh, 600px);
+  overflow: auto;
+}
+.svg-preview-frame img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.svg-preview-frame.bg-white,
+.history .thumb-svg img {
+  background: white;
+}
+.svg-preview-frame.bg-black {
+  background: black;
+}
+.svg-preview-frame.bg-checker {
+  background: repeating-conic-gradient(#ddd 0% 25%, white 0% 50%) 0 0 / 16px
+    16px;
+}
+.svg-code {
+  margin: 0;
+  padding: 8px;
+  background: #141619;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.preview-actions {
+  flex-wrap: wrap;
+}
+.svg-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.svg-links a {
+  color: var(--mint);
+}
