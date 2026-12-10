@@ -18,6 +18,7 @@ const flush = async () => {
 
 async function createAppHarness({
   api = async () => ({}),
+  submit, socket,
   fetch = async () =>
     new Response(new Blob(["<svg/>"], { type: "application/octet-stream" })),
 } = {}) {
@@ -30,9 +31,9 @@ async function createAppHarness({
   source = source.replace(
     returnMain,
     `  globalThis.__testApp = {
-      convertToSvg, selectFamily, adopt, sync, switchMode, update, editControl, save, archive, restoreDraft, newRecipe, openImageTool,
+      generate, convertToSvg, selectFamily, adopt, sync, switchMode, update, editControl, save, archive, restoreDraft, newRecipe, openImageTool,
       setters: { setReady, setInfo, setCaps, setJobs, setSource, setMaskSource,
-        setSettings, setActiveJob, setBusy, setMode, setCustom },
+        setSettings, setActiveJob, setBusy, setMode, setCustom, setConnected, setDialog },
       refs: { workflow, bindings, bridge, canvas, dirty, changed,
         imageBindings },
       values: { family, settings, mode, custom, jobs, busy, activeJob, error, message, source, maskSource }
@@ -49,7 +50,7 @@ async function createAppHarness({
     loader: 'jsx', format: 'cjs', target: 'es2022',
   });
 
-  const states = [], refs = [], effects = [], downloads = [], posts = [], uploads = [];
+  const states = [], refs = [], effects = [], downloads = [], posts = [], uploads = [], timers = [];
   let stateIndex = 0, refIndex = 0, effectIndex = 0;
   const react = {
     createElement: (type, props, ...children) => ({ type, props, children }),
@@ -79,6 +80,7 @@ async function createAppHarness({
       api,
       async post(path, data) {
         posts.push([path, clone(data)]);
+        if (path === '/prompt' && submit) return submit(data);
         if (path === '/canvas-api/drafts') return { ...clone(data), id: 'fixture-draft', created: 1 };
         throw Error(`Unexpected real-operation path in App state harness: ${path}`);
       },
@@ -99,7 +101,7 @@ async function createAppHarness({
       assert.ok(name in modules, `Unexpected dependency: ${name}`);
       return modules[name];
     },
-    console,
+    console, URL, WebSocket: socket, window: {location: {href:"http://localhost:8199"}},
     fetch,
     FileReader: class {
       readAsDataURL(blob) { this.result = "data:" + blob.type; this.onload(); }
@@ -107,6 +109,7 @@ async function createAppHarness({
     localStorage: { getItem: () => null, setItem() {} },
     module: { exports: {} }, exports: {}, Set, structuredClone,
     crypto: globalThis.crypto,
+    setInterval: fn => { timers.push(fn); return fn; }, clearInterval() {},
     __loadModule: async (name) => {
       assert.equal(name, '/canvas-api/recipes.mjs');
       return recipeModule;
@@ -116,8 +119,8 @@ async function createAppHarness({
   vm.runInContext(compiled.code, context, { filename: 'main.jsx (App state harness)' });
   const render = () => {
     stateIndex = refIndex = effectIndex = 0;
-    context.__renderApp();
-    return context.__testApp;
+    const tree = context.__renderApp();
+    return {...context.__testApp, tree};
   };
   let app = render();
   app.setters.setReady(true);
@@ -130,7 +133,7 @@ async function createAppHarness({
     size: [1024, 1024],
   };
   render();
-  return { render, effects, downloads, posts, uploads };
+  return { render, effects, downloads, posts, uploads, timers };
 }
 
 function createFixtureBridge(initialPrompt = recipeModule.buildRecipe('sdxl', { prompt: 'COMFY OLD' })) {
@@ -529,4 +532,202 @@ test("opening nodes mode from unbuilt Unlimited-SVG without an image succeeds", 
     bridge.calls.some((call) => call.action === "load-api"),
     false,
   );
+});
+
+test("adopting a result archives a standard T2I graph and keeps editing and custom graphs", async () => {
+  for (const kind of ["t2i", "edit", "custom"]) {
+    const h = await createAppHarness();
+    const graph = recipeModule.buildRecipe("sdxl", kind === "edit" ? { image: "a.png" } : {});
+    const bridge = createFixtureBridge(graph);
+    const app = attachBuiltRecipe(h, bridge);
+    app.refs.imageBindings.current = recipeImageBindings(graph, "a.png");
+    app.setters.setCustom(kind === "custom");
+    await h.render().adopt({ filename: "next.png" });
+    const next = h.render();
+    assert.equal(next.refs.dirty.current, kind === "t2i");
+    assert.equal(next.refs.workflow.current === null, kind === "t2i");
+    assert.equal(h.posts.length, kind === "t2i" ? 1 : 0);
+  }
+});
+
+test("Ideogram draft restores ordered references and compiles at the canvas size", async () => {
+  const h = await createAppHarness();
+  const bridge = createFixtureBridge();
+  const app = h.render();
+  app.refs.bridge.current = bridge;
+  const info = Object.fromEntries(recipeModule.requiredNodes["ideogram-4.6"].map((n) => [n, {}]));
+  app.setters.setInfo(info);
+  await h.render().selectFamily("ideogram-4.6");
+  const saved = await h.render().archive();
+  await h
+    .render()
+    .restoreDraft({
+      ...saved,
+      canvasImage: "original.png",
+      canvasReferences: ["r1.png", "r2.png"],
+    });
+  const graph = (await h.render().sync()).prompt;
+  assert.deepEqual(
+    Object.values(graph)
+      .filter((n) => n.class_type === "LoadImage")
+      .slice(1)
+      .map((n) => n.inputs.image),
+    ["r1.png", "r2.png"],
+  );
+  assert.ok(Object.values(graph).some((n) => n.class_type === "GetImageSize"));
+  assert.deepEqual(Array.from((await h.render().archive()).canvasReferences), ["r1.png", "r2.png"]);
+});
+
+function elements(node) {
+  if (Array.isArray(node)) return node.flatMap(elements);
+  return node?.children ? [node, ...node.children.flatMap(elements)] : [];
+}
+function visibleText(node) {
+  if (Array.isArray(node)) return node.map(visibleText).join("");
+  if (node?.children) return visibleText(node.children);
+  return typeof node === "string" || typeof node === "number" ? String(node) : "";
+}
+
+test("Ideogram inspector applies size tiers, guards topology and uploads each reference once", async () => {
+  const h = await createAppHarness();
+  const app = h.render();
+  app.refs.bridge.current = createFixtureBridge();
+  const info = Object.fromEntries(recipeModule.requiredNodes["ideogram46"].map((n) => [n, {}]));
+  const { magicPromptLora } = recipeModule.recipeCapabilities.ideogram46.defaults;
+  info.LoraLoader.input = { required: { lora_name: [[magicPromptLora]] } };
+  info.KSamplerSelect.input = { required: { sampler_name: [["euler", "heun"]] } };
+  app.setters.setInfo(info);
+  await h.render().selectFamily("ideogram-4.6");
+  const all = () => elements(h.render().tree);
+  const button = (text) => all().find((n) => n.type === "button" && visibleText(n) === text);
+  assert.equal(h.render().values.settings.magicPrompt, true);
+  assert.ok(!all().some((n) => n.props?.label === "CFG" || visibleText(n) === "スケジュール"));
+  assert.ok(all().some((n) => n.type === "option" && visibleText(n) === "heun"));
+  button("2MP").props.onClick();
+  assert.ok(h.render().values.settings.width > 1024);
+  const picker = all().find((n) => n.type === "input" && n.props.multiple);
+  picker.props.onChange({ target: { files: [{ name: "style.png" }, { name: "layout.jpg" }] } });
+  assert.deepEqual(
+    all()
+      .filter((n) => n.type?.name === "ReferenceThumbnail")
+      .map((n) => n.props.number),
+    [1, 2],
+  );
+  const saved = await h.render().archive();
+  assert.equal(saved.canvasReferences.length, 2);
+  h.render().setters.setSource("canvas.png");
+  assert.ok(all().find((n) => n.props?.["aria-label"] === "幅").props.disabled);
+  assert.deepEqual(
+    all()
+      .filter((n) => n.type?.name === "ReferenceThumbnail")
+      .map((n) => n.props.number),
+    [2, 3],
+  );
+  const graph = (await h.render().sync()).prompt;
+  assert.deepEqual(
+    Object.values(graph)
+      .filter((n) => n.class_type === "LoadImage")
+      .slice(1)
+      .map((n) => n.inputs.image),
+    Array.from(saved.canvasReferences),
+  );
+  assert.equal(h.uploads.filter((u) => u.name.startsWith("ref-")).length, 2);
+  assert.equal(button("参照画像を追加").props.disabled, true);
+  assert.ok(
+    all().some(
+      (n) =>
+        n.type === "input" && n.props.type === "checkbox" && n.props.checked && n.props.disabled,
+    ),
+  );
+});
+
+test("WebSocket and submission share the client id and disconnected progress falls back to polling", async () => {
+  let ws;
+  class Socket {
+    constructor(url) {
+      this.url = url;
+      ws = this;
+    }
+    close() {}
+  }
+  const h = await createAppHarness({
+    socket: Socket,
+    submit: async () => ({ prompt_id: "queued" }),
+    api: async (path) =>
+      path === "/queue"
+        ? {}
+        : {
+            queued: {
+              status: { completed: true, status_str: "success" },
+              outputs: { 9: { images: [{ filename: "result.png" }] } },
+            },
+          },
+  });
+  attachBuiltRecipe(h, createFixtureBridge());
+  h.render().setters.setConnected(true);
+  h.render();
+  const subscribe = h.effects.find((f) => f.toString().includes("new WebSocket"));
+  const dispose = subscribe();
+  await h.render().generate();
+  const post = h.posts.find(([path]) => path === "/prompt");
+  assert.equal(ws.url.pathname, "/ws");
+  assert.equal(ws.url.searchParams.get("clientId"), post[1].client_id);
+  ws.onmessage({
+    data: JSON.stringify({ type: "progress", data: { prompt_id: "queued", value: 4, max: 12 } }),
+  });
+  const display = () =>
+    elements(h.render().tree)
+      .filter((n) => n.type === "footer" || n.props?.className === "primary generate")
+      .map(visibleText);
+  assert.ok(display().every((s) => s.includes("生成中 (4/12)")));
+  ws.onclose();
+  assert.ok(display().every((s) => !s.includes("4/12")));
+  assert.ok(h.render().values.busy);
+  const finishPolling = h.effects.find((f) => f.toString().includes('"/queue"'))();
+  await h.timers.at(-1)();
+  assert.equal(h.render().values.activeJob, null);
+  assert.equal(h.render().values.jobs[0].status, "完了");
+  finishPolling();
+  dispose();
+});
+
+test("manual dimensions keep their bounds when a compiled Ideogram recipe is reused", async () => {
+  const h = await createAppHarness();
+  const app = h.render();
+  app.refs.bridge.current = createFixtureBridge();
+  app.setters.setInfo(
+    Object.fromEntries(recipeModule.requiredNodes.ideogram46.map((type) => [type, {}])),
+  );
+  await h.render().selectFamily("ideogram-4.6");
+  await h.render().sync();
+  h.render().update("width", 8192);
+  h.render().update("height", 8192);
+  await assert.rejects(h.render().sync(), /width|height/);
+  assert.equal(
+    Object.values(app.refs.bridge.current.snapshot().prompt).find(
+      (n) => n.class_type === "Ideogram4Scheduler",
+    ).inputs.width,
+    1024,
+  );
+});
+
+test("autoSize validates the 32px-aligned canvas dimensions and prompts switching to manual size when out of range", async () => {
+  for (const badSize of [
+    [128, 128],
+    [5000, 5000],
+    [2048, 256],
+  ]) {
+    const h = await createAppHarness();
+    const app = h.render();
+    app.refs.bridge.current = createFixtureBridge();
+    app.setters.setInfo(
+      Object.fromEntries(recipeModule.requiredNodes["ideogram-4.6"].map((type) => [type, {}])),
+    );
+    await h.render().selectFamily("ideogram-4.6");
+    h.render().setters.setSource("data:image/png;base64,fixture");
+    h.render().refs.canvas.current.size = badSize;
+    await assert.rejects(h.render().sync(), /手動サイズ/);
+    h.render().update("autoSize", false);
+    await assert.doesNotReject(h.render().sync());
+  }
 });

@@ -101,3 +101,27 @@ export async function cancelJob(api, post, id) {
     return { ...job, status: "停止要求中" };
   }
 }
+
+export function generationProgress(payload, promptId) {
+  if (!promptId || typeof payload !== "string") return null;
+  let event;
+  try {
+    event = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  const data = event?.data;
+  if (data?.prompt_id !== promptId) return null;
+  if (event.type === "executing" && data.node != null) return "生成中…";
+  if (
+    event.type === "progress" &&
+    Number.isFinite(data.value) &&
+    Number.isFinite(data.max) &&
+    data.value >= 0 &&
+    data.max > 0 &&
+    data.value <= data.max
+  ) {
+    return `生成中 (${data.value}/${data.max})`;
+  }
+  return null;
+}

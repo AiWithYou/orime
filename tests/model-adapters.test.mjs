@@ -17,6 +17,7 @@ const RECIPES_PATH = path.resolve(__dirname, "../adapters/recipes.mjs");
 const ALL_FAMILY_KEYS = [
   "unlimited-svg", "unlimited_svg", "unlimitedsvg",
   "sdxl",
+  "ideogram-4.6", "ideogram4.6", "ideogram-46", "ideogram46",
   "anima",
   "anima-base-v1",
   "anima-base",
@@ -882,4 +883,146 @@ test("Unlimited-SVG rejects incompatible inputs and invalid generation settings"
     vae: "a", lora: "a", modelPatch: "a", temperature: 2.1, maxTokens: 63, imageSize: 512, backend: "other"})) {
     assert.throws(() => buildRecipe("unlimited-svg", {image: "a.png", [key]: value}), new RegExp(key, "i"));
   }
+});
+
+test("Ideogram auto edit wires original and aligned references to distinct V3 slots", () => {
+  const settings = {
+    image: "edit.png",
+    references: ["style.png"],
+    magicPrompt: true,
+    seed: 19,
+    clipDevice: "cpu",
+    prompt: "change the sign",
+  };
+  const graph = buildRecipe("ideogram46", settings);
+  assertValidPromptGraph(graph, "ideogram46", settings);
+  const one = (type) => findSingleNode(graph, type);
+  const ref = one("ReferenceMultiLatent"),
+    magic = one("Ideogram46MagicPrompt");
+  const source = findNodesByClass(graph, "LoadImage");
+  const sized = findNodesByClass(graph, "ResizeImageMaskNode");
+  for (let i = 0; i < source.length; i++) {
+    assert.deepEqual(sized[i].inputs, {
+      input: [source[i].id, 0],
+      resize_type: "stretch to multiple",
+      "resize_type.multiple": 32,
+      scale_method: "lanczos",
+    });
+    assert.deepEqual(ref.inputs[`images.image${i}`], [sized[i].id, 0]);
+    assert.deepEqual(magic.inputs[`images.image${i + 1}`], [source[i].id, 0]);
+  }
+  assert.deepEqual(
+    source.map((n) => n.inputs.image),
+    ["edit.png", "style.png"],
+  );
+  assert.equal(one("CLIPLoader").inputs.device, "cpu");
+  assert.deepEqual(magic.inputs.clip, [one("LoraLoader").id, 1]);
+  assert.deepEqual(one("CLIPTextEncode").inputs, {
+    clip: [one("CLIPLoader").id, 0],
+    text: [magic.id, 0],
+  });
+  assert.deepEqual(one("BasicGuider").inputs.conditioning, [ref.id, 0]);
+  assert.deepEqual(one("SamplerCustomAdvanced").inputs.latent_image, [ref.id, 2]);
+  assert.deepEqual(one("GetImageSize").inputs.image, [sized[0].id, 0]);
+  assert.deepEqual(one("Ideogram4Scheduler").inputs, {
+    steps: 12,
+    width: [one("GetImageSize").id, 0],
+    height: [one("GetImageSize").id, 1],
+    mu: 1.25,
+    std: 2.25,
+    alpha: 0.25,
+  });
+  assert.deepEqual(one("Ideogram46Snapback").inputs.reference, [source[0].id, 0]);
+  assert.deepEqual(one("SaveImage").inputs.images, [one("Ideogram46Snapback").id, 0]);
+  assert.equal(magic.inputs.seed, one("RandomNoise").inputs.noise_seed);
+});
+
+test("Ideogram T2I, references only and manual-size editing use explicit latents", () => {
+  for (const options of [
+    {},
+    { references: ["style.png"] },
+    { image: "source.png", height: 1536, snapback: false },
+  ]) {
+    const g = buildRecipe("ideogram4.6", options);
+    assertValidPromptGraph(g, "ideogram4.6", options);
+    assert.deepEqual(findSingleNode(g, "EmptyFlux2LatentImage").inputs, {
+      width: 1024,
+      height: options.height ?? 1024,
+      batch_size: 1,
+    });
+    for (const type of ["GetImageSize", "Ideogram46Snapback", "LoraLoader", "KSampler"]) {
+      assert.equal(findNodesByClass(g, type).length, 0);
+    }
+  }
+});
+
+test("Ideogram rejects unsupported topology, dimensions and scalar ranges", () => {
+  const invalid = {
+    checkpoint: "other",
+    modelPatch: "other",
+    lora: "other",
+    mask: true,
+    references: [null],
+    clipDevice: "cuda",
+    magicPrompt: 1,
+    snapback: null,
+    snapbackShadeMatch: 0,
+    width: 272.5,
+    height: 8208,
+    steps: 201,
+    mu: Infinity,
+    std: 0,
+    alpha: -1,
+    magicPromptMaxLength: 32769,
+    magicPromptTemperature: 3,
+    magicPromptTopK: 1.5,
+    magicPromptTopP: 2,
+    snapbackThreshold: 256,
+    snapbackBlur: 65,
+    snapbackFeather: 513,
+  };
+  for (const [key, val] of Object.entries(invalid)) {
+    assert.throws(() => buildRecipe("ideogram-46", { [key]: val }), new RegExp(key, "i"));
+  }
+  for (const args of [
+    { width: 8192, height: 4096 },
+    { width: 8192 },
+    { height: 128 },
+    { references: "a" },
+    { references: [" "] },
+    { image: "edit.png", references: Array(50).fill("r.png") },
+  ]) {
+    assert.throws(() => buildRecipe("ideogram46", args));
+  }
+  assert.doesNotThrow(() => buildRecipe("ideogram46", { references: Array(50).fill("r.png") }));
+});
+
+test("Ideogram Magic Prompt always receives linked width and height including manual sizes", () => {
+  for (const options of [
+    { magicPrompt: true, width: 1280, height: 768 },
+    { image: "source.png", magicPrompt: true, width: 1280, height: 768 },
+  ]) {
+    const g = buildRecipe("ideogram-4.6", options);
+    assertValidPromptGraph(g, "ideogram-4.6", options);
+    const magic = findSingleNode(g, "Ideogram46MagicPrompt");
+    const latent = findSingleNode(g, "EmptyFlux2LatentImage");
+    const scheduler = findSingleNode(g, "Ideogram4Scheduler");
+    assert.ok(Array.isArray(magic.inputs.width));
+    assert.ok(Array.isArray(magic.inputs.height));
+    assert.deepEqual(magic.inputs.width, latent.inputs.width);
+    assert.deepEqual(magic.inputs.height, latent.inputs.height);
+    assert.deepEqual(magic.inputs.width, scheduler.inputs.width);
+    assert.deepEqual(magic.inputs.height, scheduler.inputs.height);
+    const prims = findNodesByClass(g, "PrimitiveInt");
+    assert.equal(prims.length, 2);
+    assert.equal(g[magic.inputs.width[0]].class_type, "PrimitiveInt");
+    assert.equal(g[magic.inputs.width[0]].inputs.value, 1280);
+    assert.equal(g[magic.inputs.height[0]].class_type, "PrimitiveInt");
+    assert.equal(g[magic.inputs.height[0]].inputs.value, 768);
+  }
+  const autoGraph = buildRecipe("ideogram-4.6", { image: "source.png", magicPrompt: true });
+  const autoMagic = findSingleNode(autoGraph, "Ideogram46MagicPrompt");
+  assert.ok(Array.isArray(autoMagic.inputs.width));
+  assert.ok(Array.isArray(autoMagic.inputs.height));
+  assert.equal(findNodesByClass(autoGraph, "PrimitiveInt").length, 0);
 });

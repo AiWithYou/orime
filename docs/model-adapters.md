@@ -13,11 +13,14 @@ Model weights are not bundled. Use the filenames reported by the connected Comfy
 - **`requiredNodes`**: Frozen map keyed by every supported `family` / variant ID and alias, listing every ComfyUI `class_type` that `buildRecipe` can emit for that family/variant so callers can check `/object_info` before queueing.
 - **`getRequiredNodes(family, settings = {})`**: Convenience helper that returns the exact deduplicated array of ComfyUI `class_type` names emitted for a specific `buildRecipe(family, settings)` call (useful when a server supports a family's T2I graph but lacks nodes required only for editing/inpainting).
 
+- **`readIdeogramControls(settings)`** validates the editable Ideogram sampler, size, Magic Prompt and Snapback controls for both new and compiled recipes.
+
 ## Supported Families and Variants
 
 | Family / Alias | Canonical Variant | Supported Modes | Default Loaders |
 | --- | --- | --- | --- |
 | `unlimited-svg`, `unlimited_svg`, `unlimitedsvg` | `unlimited-svg` | Image to SVG | `CLIPLoader` or `UnlimitedSVGLoader` |
+| `ideogram-4.6`, `ideogram4.6`, `ideogram-46`, `ideogram46` | `ideogram-4.6` | `t2i`, `edit`, references | Separate diffusion model, Qwen3-VL-8B and FLUX.2 VAE |
 | `sdxl` | `sdxl` | `t2i`, `img2img`, `inpaint` | `CheckpointLoaderSimple` (+ optional `VAELoader`) |
 | `anima`, `anima-base-v1`, `anima-base`, `anima-base-v1.0` | `anima-base-v1` | `t2i`, `inpaint` (LLLite mask patch) | `UNETLoader` + `CLIPLoader` (`type: "stable_diffusion"`) + `VAELoader` (or `CheckpointLoaderSimple` via `checkpoint`) |
 | `anima-preview`, `anima-preview3` | `anima-preview` | `t2i` only | `UNETLoader` + `CLIPLoader` (`type: "stable_diffusion"`) + `VAELoader` (or `CheckpointLoaderSimple` via `checkpoint`) |
@@ -32,22 +35,22 @@ Family matching is case-insensitive and trims surrounding whitespace.
 | Field | Type | Description |
 | --- | --- | --- |
 | `prompt` | `string` | Positive text prompt (default `""`). |
-| `negative` | `string` | Negative text prompt (default `""`). Ignored by `minimax-h3-image` because its official graph uses `ConditioningZeroOut` instead of a negative encoder (`recipeCapabilities[family].supportsNegativePrompt === false`). |
-| `width`, `height` | `number` | Target output pixel dimensions. Must respect each family's alignment step (`8` for SDXL/Anima, `16` for MOSS-Image, `32` for MiniMax-H3-Image). For `minimax-h3-image` edit mode, `0` or omitted lets `MiniMaxH3ImageConditioning` compute reference-scaled dimensions; for `moss-image` edit mode, omitting both uses `GetImageSize` from the 1 MP scaled input image. |
+| `negative` | `string` | Negative text prompt (default `""`). Ignored by `ideogram-4.6` (positive conditioning only) and `minimax-h3-image` (uses `ConditioningZeroOut`) (`recipeCapabilities[family].supportsNegativePrompt === false`). |
+| `width`, `height` | `number` | Target output pixel dimensions. Must respect each family's alignment step (`8` for SDXL/Anima, `16` for MOSS-Image and Ideogram 4.6, `32` for MiniMax-H3-Image). For `minimax-h3-image` edit mode, `0` or omitted lets `MiniMaxH3ImageConditioning` compute reference-scaled dimensions; for `moss-image` edit mode, omitting both uses `GetImageSize` from the 1 MP scaled input image. |
 | `seed` | `number` | Non-negative integer noise seed (`default: 0`). |
-| `steps` | `number` | Positive integer sampling step count (`1..10000`). |
-| `cfg` | `number` | Classifier-Free Guidance scale (`0..100`). |
+| `steps` | `number` | Positive integer sampling step count (`1..200` for Ideogram 4.6, otherwise `1..10000`). |
+| `cfg` | `number` | Classifier-Free Guidance scale (`0..100`). Unused by Ideogram 4.6. |
 | `denoise` | `number` | Denoising strength in `[0, 1]`. |
 | `sampler`, `sampler_name` | `string` | Optional ComfyUI `KSampler` sampler name override. |
 | `scheduler` | `string` | Optional ComfyUI `KSampler` scheduler override. |
-| `checkpoint` | `string` | Checkpoint filename for `CheckpointLoaderSimple` (`sdxl`, or single-file `anima` override). Rejected for `minimax-h3-image` and `moss-image`. |
-| `unet` | `string` | Diffusion model filename for `UNETLoader` (`anima`, `minimax-h3-image`, `moss-image`). Rejected for `sdxl` and when combined with `checkpoint`. |
-| `clip` | `string` | Text encoder filename (also selects the Unlimited-SVG model for either backend). Used by `CLIPLoader` (`anima`, `minimax-h3-image`, `moss-image`). Rejected for `sdxl` and when combined with `checkpoint`. |
+| `checkpoint` | `string` | Checkpoint filename for `CheckpointLoaderSimple` (`sdxl`, or single-file `anima` override). Rejected for `ideogram-4.6`, `minimax-h3-image` and `moss-image`. |
+| `unet` | `string` | Diffusion model filename for `UNETLoader` (`anima`, `ideogram-4.6`, `minimax-h3-image`, `moss-image`). Rejected for `sdxl` and when combined with `checkpoint`. |
+| `clip` | `string` | Text encoder filename (also selects the Unlimited-SVG model for either backend). Used by `CLIPLoader` (`anima`, `ideogram-4.6`, `minimax-h3-image`, `moss-image`). Rejected for `sdxl` and when combined with `checkpoint`. |
 | `vae` | `string` | VAE filename for `VAELoader`. Supported across diffusion families (optional override on `sdxl`). |
 | `lora` | `string` | Optional edit LoRA filename override for `moss-image` edit mode (`LoraLoaderModelOnly`). |
 | `modelPatch` | `string` | Optional LLLite model patch filename override for `anima-base-v1` inpainting (`ModelPatchLoader`). |
 | `image` | `string` | Input image filename (for `LoadImage`) to enter `img2img` / `edit` / `inpaint` mode. |
-| `mask` | `boolean \| string` | Mask flag (`true` to use the input image's alpha channel via `LoadImage` output slot `1`, or a separate mask image filename string). Throws an `Error` if truthy without `image` or on any family/variant that does not wire mask inpainting (`anima-preview`, `minimax-h3-image`, `moss-image`, `unlimited-svg`). |
+| `mask` | `boolean \| string` | Mask flag (`true` to use the input image's alpha channel via `LoadImage` output slot `1`, or a separate mask image filename string). Throws an `Error` if truthy without `image` or on any family/variant that does not wire mask inpainting (`anima-preview`, `ideogram-4.6`, `minimax-h3-image`, `moss-image`, `unlimited-svg`). |
 
 ## Family Specifications and Defaults
 
@@ -114,10 +117,10 @@ Canvas detects the installed converter from ComfyUI. Backend `nynxz` (preferred)
 `buildRecipe(family, settings)` throws descriptive `Error` instances instead of silently falling back when:
 - `family` is missing or unknown.
 - `settings` is defined and not a plain object (including `null` or arrays), or any provided field has an invalid type/range (`prompt`, `negative`, `width`, `height`, `seed`, `steps`, `cfg`, `denoise`, model filenames).
-- `width` or `height` violates the family's step alignment (`8` for SDXL/Anima, `16` for MOSS-Image, `32` for MiniMax-H3-Image).
-- `checkpoint` is passed to `minimax-h3-image` or `moss-image`, `unet`/`clip` is passed to `sdxl`, or `checkpoint` is combined with `unet`/`clip` on `anima`.
+- `width` or `height` violates the family's step alignment (`8` for SDXL/Anima, `16` for MOSS-Image and Ideogram 4.6, `32` for MiniMax-H3-Image).
+- `checkpoint` is passed to `ideogram-4.6`, `minimax-h3-image` or `moss-image`, `unet`/`clip` is passed to `sdxl`, or `checkpoint` is combined with `unet`/`clip` on `anima`.
 - `image` is passed to `anima-preview` (T2I-only) or passed to `anima-base-v1` without `mask`.
-- `mask` is truthy without `image`, or passed to `anima-preview`, `minimax-h3-image`, `moss-image`, or `unlimited-svg`.
+- `mask` is truthy without `image`, or passed to `anima-preview`, `ideogram-4.6`, `minimax-h3-image`, `moss-image`, or `unlimited-svg`.
 
 ## Official Comfy-Org Source References
 
@@ -137,3 +140,24 @@ Canvas detects the installed converter from ComfyUI. Backend `nynxz` (preferred)
   - https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_moss_image_t2i.json
   - https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_moss_image_base_t2i.json
   - https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_moss_image_edit.json
+
+## Ideogram 4.6
+
+Requires ComfyUI v0.48.0 or later. The default split loaders use `ideogram_4.6_int8_convrot.safetensors`, `qwen3vl_8b_int8_convrot.safetensors` (type `ideogram4`) and standard `flux2-vae.safetensors`. This is the 24 GB configuration. For 16 GB, select `qwen3vl_8b_w4a8.safetensors` and optionally set `clipDevice` to `cpu` (default `default`). Avoid the small or pre-normalized VAE. The model takes positive conditioning only. Euler, BasicGuider and SamplerCustomAdvanced use the following scheduler settings.
+
+| Setting | Default | Accepted range |
+| --- | --- | --- |
+| width, height | 1024 × 1024 | 256–8192 per side in multiples of 16, at most 4096² pixels and 6:1 in either orientation |
+| steps | 12 | integer 1–200 |
+| mu, std, alpha | 1.25, 2.25, 0.25 | −10–10, 0.1–5, 0–2 |
+| magicPromptMaxLength, magicPromptTopK | 8192, 20 | integers 1–32768, 0–1000 |
+| magicPromptTemperature, magicPromptTopP | 0.7, 0.8 | 0–2, 0–1 |
+| snapbackThreshold, snapbackBlur, snapbackFeather | 15, 8, 60 | 0–255, 0–64, 0–512 |
+
+`references` defaults to an empty array. Supply nonblank uploaded filenames in display order, up to 50 images including the optional edit source (`image`). Each image is resized to the 32-pixel grid using Lanczos. ReferenceMultiLatent takes the resized images starting at `images.image0`. When editing with both dimensions omitted, GetImageSize supplies the scheduler dimensions and output 2 of ReferenceMultiLatent supplies the empty latent. Explicit dimensions or reference-only generation use EmptyFlux2LatentImage. An omitted single side defaults to 1024.
+
+`magicPrompt` defaults to false. Set it to true to expand text using `magicPromptLora` (default `qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors`). LoraLoader applies strengths 0 to the model and 1 to the encoder. Magic Prompt receives the original images starting at `images.image1`. When `magicPrompt` is enabled with explicit dimensions, two `PrimitiveInt` nodes supply the `width` and `height` links shared by `Ideogram46MagicPrompt`, `EmptyFlux2LatentImage`, and `Ideogram4Scheduler` (since `Ideogram46MagicPrompt` defines `width` and `height` as link-only inputs). CLIPTextEncode encodes the expanded text with the original encoder. The noise and expansion use the same seed.
+
+`snapback` and `snapbackShadeMatch` default to true. Snapback compares the decoded edit with the original first image. It restores pixels at the reference size or its 32-pixel grid size. Other output dimensions pass through. Canvas can composite a painted selection after generation. The adapter rejects a native mask, checkpoint, modelPatch or generic lora, invalid references, out-of-range or nonfinite values, unsupported devices and non-boolean switches.
+
+[Official nodes](https://github.com/Comfy-Org/ComfyUI/pull/18322) · [Text-to-image workflow](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_ideogram_4_6_text_to_image.json) · [Edit workflow](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_ideogram_4_6_image_edit.json)

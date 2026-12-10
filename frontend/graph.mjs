@@ -63,11 +63,60 @@ export function inputChoices(info, type, input) {
   const spec =
     info[type]?.input?.required?.[input] ??
     info[type]?.input?.optional?.[input];
-  return Array.isArray(spec?.[0])
-    ? spec[0]
-    : spec?.[0] === "COMBO" && Array.isArray(spec[1]?.options)
-      ? spec[1].options
-      : [];
+  if (Array.isArray(spec?.[0])) return spec[0];
+  if (!Array.isArray(spec?.[1]?.options)) return [];
+  if (spec[0] === "COMBO") return spec[1].options;
+  if (spec[0] === "COMFY_DYNAMICCOMBO_V3")
+    return spec[1].options.map((option) => option.key);
+  return [];
+}
+
+const advancedKeys = {
+  Ideogram4Scheduler: { mu: "mu", std: "std", alpha: "alpha" },
+  CLIPLoader: { device: "clipDevice" },
+  Ideogram46MagicPrompt: {
+    max_length: "magicPromptMaxLength",
+    temperature: "magicPromptTemperature",
+    top_k: "magicPromptTopK",
+    top_p: "magicPromptTopP",
+  },
+  Ideogram46Snapback: {
+    change_threshold: "snapbackThreshold",
+    blur: "snapbackBlur",
+    feather: "snapbackFeather",
+    shade_match: "snapbackShadeMatch",
+  },
+};
+
+function advancedPromptBinding(prompt, samplerId) {
+  let nodeId = samplerId;
+  const roles = [];
+  const follow = (input, type) => {
+    const owner = prompt[nodeId];
+    const target = owner.inputs[input];
+    if (
+      !Array.isArray(target) ||
+      target[1] !== 0 ||
+      prompt[target[0]]?.class_type !== type
+    )
+      return false;
+    roles.push({ nodeId, type: owner.class_type, input, target: [...target] });
+    nodeId = String(target[0]);
+    return true;
+  };
+  if (!follow("guider", "BasicGuider")) return;
+  if (follow("conditioning", "ReferenceMultiLatent")) {
+    if (!follow("positive", "CLIPTextEncode")) return;
+  } else if (!follow("conditioning", "CLIPTextEncode")) return;
+  const input = follow("text", "Ideogram46MagicPrompt") ? "prompt" : "text";
+  if (typeof prompt[nodeId].inputs[input] !== "string") return;
+  return {
+    key: "prompt",
+    nodeId,
+    type: prompt[nodeId].class_type,
+    input,
+    roles,
+  };
 }
 export function recipeBindings(prompt) {
   const samplerEntry = Object.entries(prompt).find(
@@ -77,6 +126,47 @@ export function recipeBindings(prompt) {
   const positive = String(sampler?.inputs.positive?.[0]);
   const negative = String(sampler?.inputs.negative?.[0]);
   const out = [];
+  const advanced =
+    !sampler &&
+    Object.entries(prompt).find(
+      ([, n]) => n.class_type === "SamplerCustomAdvanced",
+    );
+  if (advanced) {
+    const binding = advancedPromptBinding(prompt, advanced[0]);
+    if (binding) out.push(binding);
+    const sigmas = advanced[1].inputs.sigmas;
+    if (
+      Array.isArray(sigmas) &&
+      sigmas[1] === 0 &&
+      prompt[sigmas[0]]?.class_type === "Ideogram4Scheduler"
+    ) {
+      const schedId = String(sigmas[0]);
+      for (const dim of ["width", "height"]) {
+        const ref = prompt[schedId].inputs[dim];
+        if (
+          Array.isArray(ref) &&
+          ref[1] === 0 &&
+          prompt[ref[0]]?.class_type === "PrimitiveInt" &&
+          typeof prompt[ref[0]].inputs?.value === "number"
+        ) {
+          out.push({
+            key: dim,
+            nodeId: String(ref[0]),
+            type: "PrimitiveInt",
+            input: "value",
+            roles: [
+              {
+                nodeId: schedId,
+                type: "Ideogram4Scheduler",
+                input: dim,
+                target: [String(ref[0]), 0],
+              },
+            ],
+          });
+        }
+      }
+    }
+  }
   const keys = {
     width: "width",
     height: "height",
@@ -103,6 +193,16 @@ export function recipeBindings(prompt) {
   for (const [id, n] of Object.entries(prompt))
     for (const [input, value] of Object.entries(n.inputs)) {
       let key = keys[input];
+      if (advanced) {
+        key = advancedKeys[n.class_type]?.[input] ?? key;
+        if (
+          n.class_type === "LoraLoader" &&
+          input === "lora_name" &&
+          n.inputs.strength_model === 0 &&
+          n.inputs.strength_clip === 1
+        )
+          key = "magicPromptLora";
+      }
       if (
         ["UnlimitedSVG_ImageToSVG", "UnlimitedSVGImageToSVG"].includes(
           n.class_type,
@@ -132,16 +232,19 @@ export function inspectBindings(prompt, bindings) {
   const values = {},
     blocked = {};
   for (const b of bindings) {
-    if (b.role) {
-      const owner = prompt[b.role.nodeId];
-      if (
-        owner?.class_type !== b.role.type ||
-        JSON.stringify(owner.inputs[b.role.input]) !==
-          JSON.stringify(b.role.target)
-      ) {
-        blocked[b.key] = "接続先が変わりました";
-        continue;
-      }
+    const roles = b.role ? [b.role, ...(b.roles ?? [])] : (b.roles ?? []);
+    if (
+      roles.some((role) => {
+        const owner = prompt[role.nodeId];
+        return (
+          owner?.class_type !== role.type ||
+          JSON.stringify(owner.inputs[role.input]) !==
+            JSON.stringify(role.target)
+        );
+      })
+    ) {
+      blocked[b.key] = "接続先が変わりました";
+      continue;
     }
     const n = prompt[b.nodeId];
     if (!n || n.class_type !== b.type || !(b.input in n.inputs)) {

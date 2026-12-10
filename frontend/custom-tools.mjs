@@ -58,6 +58,17 @@ export const imageTools = [
   },
 ];
 export const labels = {
+  mu: "平均 (mu)",
+  std: "標準偏差 (std)",
+  alpha: "解像度補正 (alpha)",
+  change_threshold: "しきい値",
+  blur: "ぼかし",
+  feather: "フェザー",
+  shade_match: "色味合わせ",
+  top_k: "上位候補数 (Top K)",
+  top_p: "累積確率 (Top P)",
+  scale_method: "補間方法",
+  resize_type: "サイズ変更方式",
   temperature: "温度",
   max_tokens: "最大トークン数",
   max_length: "最大トークン数",
@@ -197,6 +208,17 @@ export function buildImageTool(id, info, image, values = {}, mask) {
   return g;
 }
 const groups = [
+  {
+    id: "ideogram",
+    label: "Ideogram 4.6",
+    types: [
+      "Ideogram4Scheduler",
+      "Ideogram46MagicPrompt",
+      "Ideogram46Snapback",
+      "ReferenceMultiLatent",
+    ],
+    inputs: null,
+  },
   {
     id: "svg",
     label: "SVG変換",

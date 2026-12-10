@@ -38,3 +38,40 @@ export function shortcutAction(event) {
     null
   );
 }
+
+export function sizePresetsFor(caps, scaleMp = 1) {
+  const {
+    step = 8,
+    minDimension = step,
+    maxDimension = 8192,
+    maxPixels = Infinity,
+    width = 1024,
+    height = 1024,
+  } = caps?.defaults ?? {};
+  const pixels = Math.min(width * height * scaleMp, maxPixels);
+  return [
+    [1, 1],
+    [2, 3],
+    [3, 2],
+    [4, 5],
+    [16, 9],
+    [9, 16],
+  ].map(([x, y]) => {
+    const unit = Math.min(
+      Math.sqrt(pixels / (x * y)),
+      maxDimension / Math.max(x, y),
+    );
+    const align = (n) =>
+      Math.max(
+        Math.ceil(minDimension / step),
+        Math.min(Math.floor(maxDimension / step), Math.round(n / step)),
+      ) * step;
+    let w = align(unit * x),
+      h = align(unit * y);
+    if (w * h > maxPixels) {
+      if (w >= h) w = Math.floor(maxPixels / h / step) * step;
+      else h = Math.floor(maxPixels / w / step) * step;
+    }
+    return [`${x}:${y}`, w, h];
+  });
+}

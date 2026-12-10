@@ -33,6 +33,7 @@ import {
 } from "./graph.mjs";
 import { augmentRecipe, compositeMasked } from "./recipe-options.mjs";
 import {
+  generationProgress,
   reconcileJob,
   pendingJob,
   shouldPollJob,
@@ -45,10 +46,15 @@ import {
   recipeImageBindings,
 } from "./canvas-inputs.mjs";
 import {
+  detectIdeogram46Support,
   detectUnlimitedSvgBackend,
   suggestModelFiles,
 } from "./model-files.mjs";
-import { imageEditSettings, shortcutAction } from "./editor-controls.mjs";
+import {
+  imageEditSettings,
+  shortcutAction,
+  sizePresetsFor,
+} from "./editor-controls.mjs";
 import { templateWithImage } from "./node-templates.mjs";
 import {
   buildImageTool,
@@ -64,6 +70,7 @@ import "./style.css";
 
 const families = [
   ["sdxl", "SDXL"],
+  ["ideogram-4.6", "Ideogram 4.6"],
   ["anima", "Anima Base v1"],
   ["anima-preview", "Anima Preview"],
   ["minimax-h3", "MiniMax H3 / P-H3"],
@@ -124,6 +131,38 @@ function Field({
     </label>
   );
 }
+function ReferenceThumbnail({ reference, number, locked, onRemove }) {
+  const [localUrl, setLocalUrl] = useState("");
+  useEffect(() => {
+    if (typeof reference === "string") return;
+    const url = URL.createObjectURL(reference);
+    setLocalUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [reference]);
+  let src = localUrl;
+  if (typeof reference === "string") {
+    const parts = reference.split("/");
+    src = imageURL({
+      filename: parts.pop(),
+      subfolder: parts.join("/"),
+      type: "input",
+    });
+  }
+  return (
+    <li>
+      {src && <img src={src} alt="" />}
+      <span>image {number}</span>
+      <button
+        aria-label={`image ${number} を削除`}
+        disabled={locked}
+        onClick={onRemove}
+      >
+        <X size={14} />
+      </button>
+    </li>
+  );
+}
+
 function App({ onShutdown } = {}) {
   const [preview, setPreview] = useState(null);
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -163,6 +202,18 @@ function App({ onShutdown } = {}) {
   const [controls, setControls] = useState([]),
     [pins, setPins] = useState([]),
     [drafts, setDrafts] = useState([]);
+  const [references, setReferences] = useState([]);
+  const referencePicker = useRef(null);
+  const referenceUploads = useRef(new WeakMap());
+  const [scaleMp, setScaleMp] = useState(1);
+  const [clientId] = useState(() => crypto.randomUUID());
+  const progressPrompt = useRef(null);
+  const [progress, setProgress] = useState("");
+  const ideogram = family === "ideogram-4.6" && !custom;
+  const ideogramSupport = detectIdeogram46Support(info);
+  const topologyLocked = !!workflow.current && !dirty.current;
+  const autoSize = ideogram && !!source && settings.autoSize !== false;
+  const fixedSize = autoSize || (!!source && family === "sdxl");
   const svgRecipe = family === "unlimited-svg" && !custom;
   const svgBackend = detectUnlimitedSvgBackend(info);
   const update = (key, value) => {
@@ -177,6 +228,28 @@ function App({ onShutdown } = {}) {
       s.checkpoint || s.unet || s.clip || s.vae ? s : { ...s, ...picks },
     );
   }, [info, family]);
+  useEffect(() => {
+    if (!connected || typeof WebSocket !== "function") return;
+    let socket;
+    try {
+      const url = new URL("/ws", window.location.href);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("clientId", clientId);
+      socket = new WebSocket(url);
+    } catch {
+      return;
+    }
+    socket.onmessage = ({ data }) => {
+      const label = generationProgress(data, progressPrompt.current);
+      if (label) setProgress(label);
+    };
+    socket.onclose = () => setProgress("");
+    return () => {
+      socket.onmessage = socket.onclose = null;
+      socket.close();
+    };
+  }, [connected, clientId]);
+
   const fail = (e) => {
     setError(e.message || String(e));
     setBusy(false);
@@ -327,6 +400,7 @@ function App({ onShutdown } = {}) {
     await archive();
     clearBindings();
     newSource(null);
+    setReferences([]);
     workflow.current = await bridge.current.call(
       data.nodes ? "load-workflow" : "load-api",
       data.nodes ? { workflow: data } : { prompt: data },
@@ -389,6 +463,30 @@ function App({ onShutdown } = {}) {
     setMode("canvas");
     setMessage(tool.label + "の設定を開きました。「生成する」で実行できます");
   }
+  async function uploadedReferences() {
+    const names = [];
+    for (const ref of references) {
+      if (typeof ref === "string") {
+        names.push(ref);
+        continue;
+      }
+      const uploads = referenceUploads.current;
+      if (!uploads.has(ref)) {
+        uploads.set(
+          ref,
+          upload(ref, `ref-${crypto.randomUUID()}-${ref.name}`).catch(
+            (error) => {
+              uploads.delete(ref);
+              throw error;
+            },
+          ),
+        );
+      }
+      names.push(await uploads.get(ref));
+    }
+    return names;
+  }
+
   async function archive() {
     let snap = null;
     let sameGraph = true;
@@ -396,6 +494,7 @@ function App({ onShutdown } = {}) {
       snap = await bridge.current.call("snapshot");
       if (workflow.current?.graphId !== snap.graphId) {
         sameGraph = false;
+        setReferences([]);
         clearBindings();
         newSource(null);
         setCustom(true);
@@ -471,6 +570,7 @@ function App({ onShutdown } = {}) {
       needsCanvasCompile,
       canvasImage,
       canvasMask,
+      canvasReferences: ideogram && sameGraph ? await uploadedReferences() : [],
     });
   }
   async function restoreDraft(d) {
@@ -492,6 +592,13 @@ function App({ onShutdown } = {}) {
     );
     setMaskSource(
       maskFile ? imageURL({ filename: maskFile, type: "input" }) : null,
+    );
+    setReferences(d.canvasReferences || []);
+    setScaleMp(
+      d.family === "ideogram-4.6" &&
+        d.settings?.width * d.settings?.height > 1.5 * 1024 ** 2
+        ? 2
+        : 1,
     );
     setSettings(d.settings || initial);
     setFamily(d.family || "sdxl");
@@ -529,6 +636,8 @@ function App({ onShutdown } = {}) {
       const url = "/canvas-api/recipes.mjs";
       const m = await import(/* @vite-ignore */ url);
       setFamily(value);
+      setReferences([]);
+      setScaleMp(1);
       if (value === "unlimited-svg") {
         setMaskSource(null);
         canvas.current?.clearMask?.();
@@ -539,6 +648,7 @@ function App({ onShutdown } = {}) {
       workflow.current = null;
       const c = m.recipeCapabilities[value];
       setCaps(c);
+      const picks = suggestModelFiles(value, info);
       setSettings((s) => {
         const next = {
           ...initial,
@@ -552,7 +662,12 @@ function App({ onShutdown } = {}) {
           modelPatch: "",
           lora: "",
           denoise: 0.7,
-          ...suggestModelFiles(value, info),
+          ...(value === "ideogram-4.6" && {
+            autoSize: true,
+            magicPrompt: !!picks.magicPromptLora,
+            magicPromptLora: "",
+          }),
+          ...picks,
         };
         return source ? imageEditSettings(next, c.defaults) : next;
       });
@@ -570,9 +685,32 @@ function App({ onShutdown } = {}) {
     if (svgRecipe && !source)
       throw Error("SVGに変換する画像を読み込んでください。");
     if (dirty.current && svgRecipe && !svgBackend)
-      throw Error(
-        "ComfyUI-UnlimitedSVGの変換ノードとSaveSVGNodeが必要です。",
-      );
+      throw Error("ComfyUI-UnlimitedSVGの変換ノードとSaveSVGNodeが必要です。");
+    if (ideogram) {
+      const url = "/canvas-api/recipes.mjs";
+      const { readIdeogramControls } = await import(/* @vite-ignore */ url);
+      if (!dirty.current) {
+        readIdeogramControls(
+          autoSize
+            ? { ...settings, width: undefined, height: undefined }
+            : settings,
+        );
+      }
+      if (autoSize && source) {
+        const dims = sourceSize || canvas.current?.size;
+        if (dims?.[0] > 0 && dims?.[1] > 0) {
+          const alignedW = Math.max(Math.floor(dims[0] / 32) * 32, 32);
+          const alignedH = Math.max(Math.floor(dims[1] / 32) * 32, 32);
+          try {
+            readIdeogramControls({ width: alignedW, height: alignedH });
+          } catch {
+            throw Error(
+              `元画像のサイズ（${dims[0]}×${dims[1]}、調整後 ${alignedW}×${alignedH}）は自動サイズでは Ideogram 4.6 の対応範囲外です。手動サイズに切り替えてください。`,
+            );
+          }
+        }
+      }
+    }
     if (source && !dirty.current && uploadImages) {
       const current = await bridge.current.call("snapshot");
       if (current.graphId !== workflow.current?.graphId)
@@ -614,6 +752,22 @@ function App({ onShutdown } = {}) {
         ...settings,
         denoise: source && family === "sdxl" ? settings.denoise : 1,
       };
+      if (ideogram) {
+        delete s.checkpoint;
+        delete s.modelPatch;
+        delete s.lora;
+        if (autoSize) {
+          delete s.width;
+          delete s.height;
+        }
+        if (s.magicPrompt && !s.magicPromptLora)
+          throw Error("設定でMagic Prompt LoRAを選択してください。");
+        if (s.magicPrompt && !ideogramSupport.magicPrompt)
+          throw Error("Magic Promptに必要なノードがありません。");
+        if (references.length + Number(!!source) > 50)
+          throw Error("編集元と参照画像は合計50枚までです。");
+        s.references = await uploadedReferences();
+      }
       let maskFile;
       if (source) {
         s.image = await upload(
@@ -709,6 +863,7 @@ function App({ onShutdown } = {}) {
         }
         if (workflow.current?.graphId !== snap.graphId) {
           clearBindings();
+          setReferences([]);
           newSource(null);
         }
         workflow.current = snap;
@@ -734,10 +889,11 @@ function App({ onShutdown } = {}) {
     try {
       const snap = await sync();
       validatePrompt(snap.prompt, info);
-      const id = crypto.randomUUID();
+      progressPrompt.current = null;
+      setProgress("");
       const result = await post("/prompt", {
         prompt: snap.prompt,
-        client_id: id,
+        client_id: clientId,
         extra_data: {
           extra_pnginfo: { workflow: snap.workflow },
           aikimi: {
@@ -760,6 +916,7 @@ function App({ onShutdown } = {}) {
         },
         ...j,
       ]);
+      progressPrompt.current = result.prompt_id;
       setActiveJob(result.prompt_id);
       setMessage("生成中…");
     } catch (e) {
@@ -867,6 +1024,18 @@ function App({ onShutdown } = {}) {
   }
   async function adopt(image, applyEditDefaults = true) {
     const data = await fetchImageData(image);
+    if (
+      !custom &&
+      workflow.current &&
+      !imageBindings.current.some((b) => b.key === "image")
+    ) {
+      const draft = await archive();
+      if (!draft.custom) {
+        workflow.current = null;
+        clearBindings();
+        dirty.current = true;
+      }
+    }
     newSource(data, applyEditDefaults);
     setCompare(false);
     setShowHistory(false);
@@ -881,6 +1050,40 @@ function App({ onShutdown } = {}) {
     setMode("canvas");
   }
   const modelOptions = (type, input) => inputChoices(info, type, input);
+  const samplerOptions = modelOptions("KSampler", "sampler_name");
+  const samplers = samplerOptions.length
+    ? samplerOptions
+    : modelOptions("KSamplerSelect", "sampler_name");
+  const deviceField = ideogram && (
+    <label className="field-row">
+      テキストエンコーダー配置
+      <select
+        value={settings.clipDevice ?? "default"}
+        disabled={!!blocked.clipDevice}
+        onChange={(e) => update("clipDevice", e.target.value)}
+      >
+        <option value="default">default</option>
+        <option value="cpu">cpu</option>
+      </select>
+    </label>
+  );
+  const presets = sizePresetsFor(caps, ideogram ? scaleMp : 1);
+  function applyPreset([, width, height]) {
+    update("width", width);
+    update("height", height);
+  }
+  function selectMegapixels(mp) {
+    const ratio = settings.width / settings.height || 1;
+    const distance = ([label]) => {
+      const [w, h] = label.split(":").map(Number);
+      return Math.abs(Math.log(w / h / ratio));
+    };
+    const closest = sizePresetsFor(caps, mp).reduce((a, b) =>
+      distance(a) <= distance(b) ? a : b,
+    );
+    setScaleMp(mp);
+    applyPreset(closest);
+  }
   const selections = [
     ["checkpoint", "チェックポイント", "CheckpointLoaderSimple", "ckpt_name"],
     ["unet", "生成モデル", "UNETLoader", "unet_name"],
@@ -888,6 +1091,7 @@ function App({ onShutdown } = {}) {
       ? ["clip", "SVG変換モデル", "UnlimitedSVGLoader", "model_name"]
       : ["clip", "テキストエンコーダー", "CLIPLoader", "clip_name"],
     ["vae", "VAE", "VAELoader", "vae_name"],
+    ["magicPromptLora", "Magic Prompt LoRA（任意）", "LoraLoader", "lora_name"],
     ["modelPatch", "Anima マスク編集用パッチ", "ModelPatchLoader", "name"],
     ["lora", "MOSS 画像編集用LoRA", "LoraLoaderModelOnly", "lora_name"],
   ];
@@ -1010,6 +1214,16 @@ function App({ onShutdown } = {}) {
                   onClick={newRecipe}
                 >
                   新規レシピ
+                </button>
+              </div>
+            )}
+            {ideogram && connected && !ideogramSupport.supported && (
+              <div className="binding-note">
+                Ideogram 4.6 には ComfyUI v0.48.0 以降が必要です。
+                <button
+                  onClick={() => api("/object_info").then(setInfo).catch(fail)}
+                >
+                  接続を更新
                 </button>
               </div>
             )}
@@ -1142,64 +1356,115 @@ function App({ onShutdown } = {}) {
                     />
                   </details>
                 )}
-                <label className="field-row">
+                {ideogram && source && (
+                  <label className="toggle-row">
+                    <input
+                      type="checkbox"
+                      checked={autoSize}
+                      disabled={topologyLocked}
+                      onChange={(e) => update("autoSize", e.target.checked)}
+                    />
+                    元画像サイズに合わせる
+                  </label>
+                )}
+                <div className="field-row size-row">
                   画像サイズ
                   <div className="two-inputs">
                     <input
                       aria-label="幅"
-                      disabled={
-                        !!blocked.width || (!!source && family === "sdxl")
-                      }
+                      disabled={!!blocked.width || fixedSize}
                       type="number"
-                      min="64"
-                      max="8192"
-                      step="64"
+                      min={
+                        caps?.defaults.minDimension ?? caps?.defaults.step ?? 8
+                      }
+                      max={caps?.defaults.maxDimension ?? 8192}
+                      step={caps?.defaults.step ?? 8}
                       value={
-                        source && family === "sdxl" && sourceSize
-                          ? sourceSize[0]
-                          : settings.width
+                        fixedSize && sourceSize ? sourceSize[0] : settings.width
                       }
                       onChange={(e) => update("width", +e.target.value)}
                     />
                     <span>×</span>
                     <input
                       aria-label="高さ"
-                      disabled={
-                        !!blocked.height || (!!source && family === "sdxl")
-                      }
+                      disabled={!!blocked.height || fixedSize}
                       type="number"
-                      min="64"
-                      max="8192"
-                      step="64"
+                      min={
+                        caps?.defaults.minDimension ?? caps?.defaults.step ?? 8
+                      }
+                      max={caps?.defaults.maxDimension ?? 8192}
+                      step={caps?.defaults.step ?? 8}
                       value={
-                        source && family === "sdxl" && sourceSize
+                        fixedSize && sourceSize
                           ? sourceSize[1]
                           : settings.height
                       }
                       onChange={(e) => update("height", +e.target.value)}
                     />
                   </div>
-                </label>
-                <div className="parameter-pair">
+                </div>
+                {!fixedSize && (
+                  <div className="size-presets">
+                    {ideogram && (
+                      <div className="preset-buttons" aria-label="目標画素数">
+                        {[1, 2].map((mp) => (
+                          <button
+                            key={mp}
+                            aria-pressed={scaleMp === mp}
+                            disabled={!!blocked.width || !!blocked.height}
+                            onClick={() => selectMegapixels(mp)}
+                          >
+                            {mp}MP
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="preset-buttons" aria-label="画像の縦横比">
+                      {presets.map((preset) => {
+                        const [label, w, h] = preset;
+                        return (
+                          <button
+                            key={label}
+                            title={`${w} × ${h}`}
+                            disabled={!!blocked.width || !!blocked.height}
+                            aria-pressed={
+                              settings.width === w && settings.height === h
+                            }
+                            onClick={() => applyPreset(preset)}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <div
+                  className={
+                    caps?.supportsCfg === false ? "" : "parameter-pair"
+                  }
+                >
                   <Field
                     disabled={!!blocked.steps || custom}
                     label="ステップ数"
                     type="number"
                     min="1"
-                    max="150"
+                    max={ideogram ? 200 : 150}
                     value={settings.steps}
                     onChange={(v) => update("steps", v)}
                   />
-                  <Field
-                    label="CFG"
-                    type="number"
-                    min="0"
-                    max="30"
-                    step=".1"
-                    disabled={!!blocked.cfg || custom}
-                    value={settings.cfg}
-                    onChange={(v) => update("cfg", v)}
-                  />
+                  {caps?.supportsCfg !== false && (
+                    <Field
+                      label="CFG"
+                      type="number"
+                      min="0"
+                      max="30"
+                      step=".1"
+                      disabled={!!blocked.cfg || custom}
+                      value={settings.cfg}
+                      onChange={(v) => update("cfg", v)}
+                    />
+                  )}
                 </div>
                 <label className="field-row">
                   シード値
@@ -1245,21 +1510,148 @@ function App({ onShutdown } = {}) {
                   {[
                     ["sampler_name", "サンプラー"],
                     ["scheduler", "スケジュール"],
-                  ].map(([key, label]) => (
-                    <label className="field-row" key={key}>
-                      {label}
-                      <select
-                        disabled={!!blocked[key]}
-                        value={settings[key] || caps?.defaults?.[key] || ""}
-                        onChange={(e) => update(key, e.target.value)}
-                      >
-                        {modelOptions("KSampler", key).map((v) => (
-                          <option key={v}>{v}</option>
-                        ))}
-                      </select>
-                    </label>
-                  ))}
+                  ]
+                    .filter(
+                      ([key]) =>
+                        key !== "scheduler" || caps?.supportsCfg !== false,
+                    )
+                    .map(([key, label]) => (
+                      <label className="field-row" key={key}>
+                        {label}
+                        <select
+                          disabled={!!blocked[key]}
+                          value={settings[key] || caps?.defaults?.[key] || ""}
+                          onChange={(e) => update(key, e.target.value)}
+                        >
+                          {(key === "sampler_name"
+                            ? samplers
+                            : modelOptions("KSampler", key)
+                          ).map((v) => (
+                            <option key={v}>{v}</option>
+                          ))}
+                        </select>
+                      </label>
+                    ))}
                 </details>
+                {ideogram && (
+                  <>
+                    <label className="toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={!!settings.magicPrompt}
+                        disabled={topologyLocked}
+                        onChange={(e) =>
+                          update("magicPrompt", e.target.checked)
+                        }
+                      />
+                      Magic Prompt（自動拡張）
+                    </label>
+                    {settings.magicPrompt && !settings.magicPromptLora && (
+                      <button onClick={() => setDialog(true)}>
+                        設定でMagic Prompt LoRAを選択
+                      </button>
+                    )}
+                    {source && (
+                      <label className="toggle-row">
+                        <input
+                          type="checkbox"
+                          checked={settings.snapback !== false}
+                          disabled={topologyLocked}
+                          onChange={(e) => update("snapback", e.target.checked)}
+                        />
+                        Snapback（未変更ピクセル復元）
+                      </label>
+                    )}
+                    <details>
+                      <summary>詳細設定</summary>
+                      {[
+                        ["mu", "平均 (mu)", -10, 10, 0.05],
+                        ["std", "標準偏差 (std)", 0.1, 5, 0.05],
+                        ["alpha", "解像度補正 (alpha)", 0, 2, 0.05],
+                        ...(source && settings.snapback
+                          ? [
+                              ["snapbackThreshold", "しきい値", 0, 255, 0.5],
+                              ["snapbackBlur", "ぼかし", 0, 64, 0.5],
+                              ["snapbackFeather", "フェザー", 0, 512, 1],
+                            ]
+                          : []),
+                      ].map(([key, label, min, max, step]) => (
+                        <Field
+                          key={key}
+                          label={label}
+                          type="number"
+                          min={min}
+                          max={max}
+                          step={step}
+                          value={settings[key]}
+                          disabled={!!blocked[key]}
+                          onChange={(v) => update(key, v)}
+                        />
+                      ))}
+                      {source && settings.snapback && (
+                        <label className="toggle-row">
+                          <input
+                            type="checkbox"
+                            checked={settings.snapbackShadeMatch}
+                            disabled={!!blocked.snapbackShadeMatch}
+                            onChange={(e) =>
+                              update("snapbackShadeMatch", e.target.checked)
+                            }
+                          />
+                          色味合わせ
+                        </label>
+                      )}
+                      {deviceField}
+                    </details>
+                    <input
+                      hidden
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      ref={referencePicker}
+                      onChange={(e) => {
+                        const files = Array.from(e.target.files);
+                        e.target.value = "";
+                        if (
+                          references.length + files.length + Number(!!source) >
+                          50
+                        )
+                          return setError(
+                            "編集元と参照画像は合計50枚までです。",
+                          );
+                        setReferences([...references, ...files]);
+                      }}
+                    />
+                    <button
+                      disabled={topologyLocked || busy}
+                      onClick={() => referencePicker.current.click()}
+                    >
+                      参照画像を追加
+                    </button>
+                    {references.length > 0 && (
+                      <ol className="reference-list">
+                        {references.map((reference, i) => (
+                          <ReferenceThumbnail
+                            key={i}
+                            reference={reference}
+                            number={i + (source ? 2 : 1)}
+                            locked={topologyLocked || busy}
+                            onRemove={() =>
+                              setReferences((refs) =>
+                                refs.filter((_, index) => index !== i),
+                              )
+                            }
+                          />
+                        ))}
+                      </ol>
+                    )}
+                    {topologyLocked && (
+                      <small className="binding-note">
+                        自動サイズ・参照画像・機能の切替は新規レシピで変更できます。
+                      </small>
+                    )}
+                  </>
+                )}
                 <button
                   className="extras-summary"
                   onClick={() => setDialog(true)}
@@ -1386,7 +1778,7 @@ function App({ onShutdown } = {}) {
               onClick={generate}
             >
               <Sparkles size={21} />
-              {busy ? "生成中…" : "生成する"}
+              {busy ? (activeJob && progress) || "生成中…" : "生成する"}
             </button>
             {activeJob && (
               <button onClick={() => cancel(activeJob)}>
@@ -1525,7 +1917,7 @@ function App({ onShutdown } = {}) {
       )}
       <footer>
         <span className={"status-dot " + (connected ? "online" : "")} />
-        {message}
+        {(busy && activeJob && progress) || message}
         <button
           className="mobile-only history-toggle"
           onClick={() => setShowHistory((v) => !v)}
@@ -1562,15 +1954,17 @@ function App({ onShutdown } = {}) {
             <fieldset disabled={!!workflow.current && !dirty.current}>
               {selections
                 .filter(([key]) =>
-                  svgRecipe
-                    ? key === "clip"
-                    : key === "modelPatch"
-                      ? family === "anima"
-                      : key === "lora"
-                        ? family === "moss"
-                        : family === "sdxl"
-                          ? key === "checkpoint"
-                          : key !== "checkpoint",
+                  key === "magicPromptLora"
+                    ? ideogram
+                    : svgRecipe
+                      ? key === "clip"
+                      : key === "modelPatch"
+                        ? family === "anima"
+                        : key === "lora"
+                          ? family === "moss"
+                          : family === "sdxl"
+                            ? key === "checkpoint"
+                            : key !== "checkpoint",
                 )
                 .map(([key, label, type, input]) => (
                   <label key={key}>
@@ -1589,6 +1983,14 @@ function App({ onShutdown } = {}) {
                     </select>
                   </label>
                 ))}
+              {deviceField}
+              {ideogram && (
+                <p>
+                  24GB目安：生成モデル・エンコーダーともに int8_convrot。
+                  <br />
+                  16GB目安：エンコーダーは w4a8。cpu 配置でVRAMを節約できます。
+                </p>
+              )}
             </fieldset>
             {!svgRecipe && (
               <details>

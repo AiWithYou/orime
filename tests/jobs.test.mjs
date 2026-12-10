@@ -158,3 +158,21 @@ test("missing jobs stop frequent polling, while jobs in the queue remain active"
   job = reconcileJob(job, {}, { queue_running: [[0, "gone"]] });
   assert.equal(jobs.shouldPollJob(job), true);
 });
+
+test("progress is scoped to the submitted prompt and ignores binary or malformed events", async () => {
+  const { generationProgress } = await import("../frontend/jobs.mjs");
+  const event = (type, data) => JSON.stringify({ type, data: { prompt_id: "mine", ...data } });
+  assert.equal(
+    generationProgress(event("progress", { value: 4, max: 12 }), "mine"),
+    "生成中 (4/12)",
+  );
+  assert.equal(generationProgress(event("executing", { node: "4" }), "mine"), "生成中…");
+  for (const data of [
+    null,
+    "broken",
+    event("progress", { max: 0 }),
+    event("progress", { value: 3, max: 4, prompt_id: "another" }),
+  ]) {
+    assert.equal(generationProgress(data, "mine"), null);
+  }
+});

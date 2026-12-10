@@ -6,6 +6,56 @@ export function detectUnlimitedSvgBackend(info) {
   return null;
 }
 
+export function detectIdeogram46Support(info = {}) {
+  const missing = [];
+  function nodes(types) {
+    const absent = types.filter((type) => !info[type]);
+    missing.push(...absent);
+    return absent.length === 0;
+  }
+  function choice(type, input, value) {
+    const options = inputChoices(info, type, input);
+    if (!options.length || options.includes(value)) return true;
+    missing.push(`${type}.${input}: ${value}`);
+    return false;
+  }
+  const clip = choice("CLIPLoader", "type", "ideogram4");
+  const resize = choice(
+    "ResizeImageMaskNode",
+    "resize_type",
+    "stretch to multiple",
+  );
+  const t2i =
+    nodes([
+      "UNETLoader",
+      "CLIPLoader",
+      "VAELoader",
+      "CLIPTextEncode",
+      "EmptyFlux2LatentImage",
+      "RandomNoise",
+      "BasicGuider",
+      "KSamplerSelect",
+      "Ideogram4Scheduler",
+      "SamplerCustomAdvanced",
+      "VAEDecode",
+      "SaveImage",
+    ]) && clip;
+  const edit =
+    nodes([
+      "LoadImage",
+      "ResizeImageMaskNode",
+      "GetImageSize",
+      "ReferenceMultiLatent",
+      "Ideogram46Snapback",
+    ]) && resize;
+  const magicPrompt = nodes([
+    "LoraLoader",
+    "Ideogram46MagicPrompt",
+    "PrimitiveInt",
+  ]);
+  return { supported: t2i && edit, t2i, edit, magicPrompt, missing };
+}
+
 export function suggestModelFiles(family, info) {
   if (family === "unlimited-svg") {
     const backend = detectUnlimitedSvgBackend(info);
@@ -19,21 +69,48 @@ export function suggestModelFiles(family, info) {
       : "unlimited_svg.safetensors";
     const clip = files.includes(preferred)
       ? preferred
-      : files.find((file) => /unlimited[-_]svg/i.test(file.split(/[\\/]/).pop()));
+      : files.find((file) =>
+          /unlimited[-_]svg/i.test(file.split(/[\\/]/).pop()),
+        );
     return clip ? { clip } : {};
   }
   const picks = {};
   const choose = (key, type, input, names) => {
-    const found = names.find((n) =>
-      inputChoices(info, type, input).includes(n),
-    );
-    if (found) picks[key] = found;
+    const files = inputChoices(info, type, input);
+    for (const name of names) {
+      const found = files.includes(name)
+        ? name
+        : family === "ideogram-4.6" &&
+          files.find(
+            (file) =>
+              typeof file === "string" && file.split(/[\\/]/).pop() === name,
+          );
+      if (found) {
+        picks[key] = found;
+        return;
+      }
+    }
   };
   const split = (unet, clip, vae) => {
     choose("unet", "UNETLoader", "unet_name", unet);
     choose("clip", "CLIPLoader", "clip_name", clip);
     choose("vae", "VAELoader", "vae_name", vae);
   };
+  if (family === "ideogram-4.6") {
+    split(
+      [
+        "ideogram_4.6_int8_convrot.safetensors",
+        "ideogram_4.6_bf16.safetensors",
+      ],
+      ["int8_convrot", "w4a8", "w6a8", "fp8_scaled", "nvfp4", "bf16"].map(
+        (format) => `qwen3vl_8b_${format}.safetensors`,
+      ),
+      ["flux2-vae.safetensors"],
+    );
+    choose("magicPromptLora", "LoraLoader", "lora_name", [
+      "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+    ]);
+  }
   if (family === "sdxl")
     choose("checkpoint", "CheckpointLoaderSimple", "ckpt_name", [
       "sd_xl_base_1.0.safetensors",

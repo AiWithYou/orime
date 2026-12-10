@@ -165,9 +165,9 @@ function resolveSamplerParams(settings, defaults, overrides = {}) {
   };
 }
 
-function addSplitLoaders(graph, { unetName, clipName, clipType, vaeName }) {
+function addSplitLoaders(graph, { unetName, clipName, clipType, vaeName, clipDevice = 'default' }) {
   const unetId = graph.add('UNETLoader', { unet_name: unetName, weight_dtype: 'default' });
-  const clipId = graph.add('CLIPLoader', { clip_name: clipName, type: clipType, device: 'default' });
+  const clipId = graph.add('CLIPLoader', { clip_name: clipName, type: clipType, device: clipDevice });
   const vaeId = graph.add('VAELoader', { vae_name: vaeName });
   return { modelRef: [unetId, 0], clipRef: [clipId, 0], vaeRef: [vaeId, 0] };
 }
@@ -728,7 +728,243 @@ function buildUnlimitedSvgPrompt(spec, parsed) {
   return graph.prompt;
 }
 
+const IDEOGRAM_SPEC = {
+  capabilities: {
+    canonical: 'ideogram-4.6',
+    modes: { t2i: true, img2img: false, edit: true, inpaint: false },
+    supportsNegativePrompt: false,
+    supportsCfg: false,
+    supportsImageInput: true,
+    supportsReferences: true,
+    supportsMask: false,
+    loaderKind: 'split',
+    defaults: {
+      unet: 'ideogram_4.6_int8_convrot.safetensors',
+      clip: 'qwen3vl_8b_int8_convrot.safetensors',
+      clipType: 'ideogram4',
+      clipDevice: 'default',
+      vae: 'flux2-vae.safetensors',
+      magicPromptLora: 'qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors',
+      magicPrompt: false,
+      magicPromptMaxLength: 8192,
+      magicPromptTemperature: 0.7,
+      magicPromptTopK: 20,
+      magicPromptTopP: 0.8,
+      width: 1024,
+      height: 1024,
+      step: 16,
+      minDimension: 256,
+      maxDimension: 8192,
+      maxPixels: 4096 * 4096,
+      maxAspectRatio: 6,
+      steps: 12,
+      sampler_name: 'euler',
+      mu: 1.25,
+      std: 2.25,
+      alpha: 0.25,
+      snapback: true,
+      snapbackThreshold: 15,
+      snapbackBlur: 8,
+      snapbackFeather: 60,
+      snapbackShadeMatch: true,
+    },
+    limitations: [
+      'Requires ComfyUI v0.48.0+ (Ideogram4Scheduler, ReferenceMultiLatent, Ideogram46Snapback, ResizeImageMaskNode "stretch to multiple", CLIPLoader type "ideogram4").',
+      'Dimensions must be multiples of 16 between 256 and 8192 per side, total pixels <= 4096x4096, and aspect ratio <= 6:1.',
+      'CFG-free 12-step flow-matching sampler (SamplerCustomAdvanced + BasicGuider + Ideogram4Scheduler); negative prompts and CFG are not used.',
+      'Use standard flux2-vae.safetensors (not flux2-vae_small.safetensors or custom pre-normalized VAEs).',
+      'Magic Prompt requires the optional Qwen3-VL-8B magic prompt LoRA (loaded with strength_model: 0, strength_clip: 1) and Ideogram46MagicPrompt.',
+      'No native mask input; Snapback preserves unchanged pixels automatically and Canvas painted masks are composited after generation.',
+    ],
+  },
+  requiredNodes: [
+    'UNETLoader',
+    'CLIPLoader',
+    'VAELoader',
+    'LoraLoader',
+    'Ideogram46MagicPrompt',
+    'CLIPTextEncode',
+    'LoadImage',
+    'ResizeImageMaskNode',
+    'GetImageSize',
+    'ReferenceMultiLatent',
+    'EmptyFlux2LatentImage',
+    'PrimitiveInt',
+    'RandomNoise',
+    'BasicGuider',
+    'KSamplerSelect',
+    'Ideogram4Scheduler',
+    'SamplerCustomAdvanced',
+    'VAEDecode',
+    'Ideogram46Snapback',
+    'SaveImage',
+  ],
+  build: buildIdeogramPrompt,
+};
+
+/** Read the editable sampler controls for initial builds and subsequent Canvas widget updates. */
+export function readIdeogramControls(raw) {
+  const { defaults } = IDEOGRAM_SPEC.capabilities;
+  const clipDevice = raw.clipDevice === undefined ? defaults.clipDevice : raw.clipDevice;
+  if (!['default', 'cpu'].includes(clipDevice)) throw Error('clipDevice must be default or cpu');
+  const flag = (key) => {
+    if (raw[key] === undefined) return defaults[key];
+    if (typeof raw[key] !== 'boolean') throw Error(`${key} must be boolean`);
+    return raw[key];
+  };
+  const magicPrompt = flag('magicPrompt'),
+    snapback = flag('snapback');
+  const width = readDimension(raw.width, 'width', defaults.step, { defaultValue: defaults.width });
+  const height = readDimension(raw.height, 'height', defaults.step, { defaultValue: defaults.height });
+  if (
+    Math.min(width, height) < defaults.minDimension ||
+    Math.max(width, height) > defaults.maxDimension ||
+    width * height > defaults.maxPixels ||
+    Math.max(width / height, height / width) > defaults.maxAspectRatio
+  ) {
+    throw Error(
+      'Invalid Ideogram width or height: use 256..8192, at most 4096² pixels and a 6:1 aspect ratio',
+    );
+  }
+  const numeric = (key, min, max, read = readNumber) =>
+    read(raw[key], key, { min, max, defaultValue: defaults[key] });
+  const schedule = {
+    steps: numeric('steps', 1, 200, readInteger),
+    mu: numeric('mu', -10, 10),
+    std: numeric('std', 0.1, 5),
+    alpha: numeric('alpha', 0, 2),
+  };
+  const expansion = {
+    max_length: numeric('magicPromptMaxLength', 1, 32768, readInteger),
+    temperature: numeric('magicPromptTemperature', 0, 2),
+    top_k: numeric('magicPromptTopK', 0, 1000, readInteger),
+    top_p: numeric('magicPromptTopP', 0, 1),
+  };
+  const restoration = {
+    change_threshold: numeric('snapbackThreshold', 0, 255),
+    blur: numeric('snapbackBlur', 0, 64),
+    feather: numeric('snapbackFeather', 0, 512),
+    shade_match: flag('snapbackShadeMatch'),
+  };
+  const seed = readInteger(raw.seed, 'seed', { min: 0, max: Number.MAX_SAFE_INTEGER, defaultValue: 0 });
+  const samplerName =
+    readOptionalString(raw.sampler_name ?? raw.sampler, 'sampler_name') ?? defaults.sampler_name;
+  return {
+    width,
+    height,
+    schedule,
+    expansion,
+    restoration,
+    clipDevice,
+    magicPrompt,
+    snapback,
+    seed,
+    samplerName,
+  };
+}
+
+function buildIdeogramPrompt({ capabilities: { defaults } }, { raw, promptText, unet, clip, vae, image }) {
+  for (const key of ['checkpoint', 'modelPatch', 'lora']) {
+    if (raw[key] !== undefined)
+      throw Error(`Ideogram 4.6 does not support ${key}; use split loaders and magicPromptLora.`);
+  }
+  if (raw.mask) throw Error('Ideogram 4.6 does not support a native mask');
+  const references = raw.references === undefined ? [] : raw.references;
+  if (
+    !Array.isArray(references) ||
+    Array.from(references).some((name) => typeof name !== 'string' || !name.trim())
+  ) {
+    throw Error('references must be an array of non-empty filenames');
+  }
+  const images = image ? [image, ...references] : references;
+  if (images.length > 50) throw Error('image and references support up to 50 images');
+  const automatic = image !== undefined && raw.width === undefined && raw.height === undefined;
+  const {
+    width,
+    height,
+    schedule,
+    expansion,
+    restoration,
+    clipDevice,
+    magicPrompt,
+    snapback,
+    seed,
+    samplerName,
+  } = readIdeogramControls(raw);
+  const graph = createGraph();
+  const { modelRef, clipRef, vaeRef } = addSplitLoaders(graph, {
+    unetName: unet ?? defaults.unet,
+    clipName: clip ?? defaults.clip,
+    vaeName: vae ?? defaults.vae,
+    clipType: defaults.clipType,
+    clipDevice,
+  });
+  const originals = images.map((name) => [graph.add('LoadImage', { image: name }), 0]);
+  const resized = originals.map((input) => [
+    graph.add('ResizeImageMaskNode', {
+      input,
+      resize_type: 'stretch to multiple',
+      'resize_type.multiple': 32,
+      scale_method: 'lanczos',
+    }),
+    0,
+  ]);
+  let dimensions = { width, height };
+  if (automatic) {
+    const size = graph.add('GetImageSize', { image: resized[0] });
+    dimensions = { width: [size, 0], height: [size, 1] };
+  } else if (magicPrompt) {
+    dimensions = {
+      width: [graph.add('PrimitiveInt', { value: width }), 0],
+      height: [graph.add('PrimitiveInt', { value: height }), 0],
+    };
+  }
+  let text = promptText;
+  if (magicPrompt) {
+    const lora = graph.add('LoraLoader', {
+      model: modelRef,
+      clip: clipRef,
+      strength_model: 0,
+      strength_clip: 1,
+      lora_name: readOptionalString(raw.magicPromptLora, 'magicPromptLora') ?? defaults.magicPromptLora,
+    });
+    const inputs = { clip: [lora, 1], prompt: text, ...dimensions, seed, ...expansion };
+    originals.forEach((link, i) => {
+      inputs[`images.image${i + 1}`] = link;
+    });
+    text = [graph.add('Ideogram46MagicPrompt', inputs), 0];
+  }
+  let conditioning = [graph.add('CLIPTextEncode', { clip: clipRef, text }), 0];
+  if (resized.length) {
+    const inputs = { positive: conditioning, vae: vaeRef, resolution: 'keep resolution' };
+    resized.forEach((link, i) => {
+      inputs[`images.image${i}`] = link;
+    });
+    conditioning = [graph.add('ReferenceMultiLatent', inputs), 0];
+  }
+  const latent = automatic
+    ? [conditioning[0], 2]
+    : [graph.add('EmptyFlux2LatentImage', { ...dimensions, batch_size: 1 }), 0];
+  const sample = graph.add('SamplerCustomAdvanced', {
+    noise: [graph.add('RandomNoise', { noise_seed: seed }), 0],
+    guider: [graph.add('BasicGuider', { model: modelRef, conditioning }), 0],
+    sampler: [graph.add('KSamplerSelect', { sampler_name: samplerName }), 0],
+    sigmas: [graph.add('Ideogram4Scheduler', { ...schedule, ...dimensions }), 0],
+    latent_image: latent,
+  });
+  let output = [graph.add('VAEDecode', { samples: [sample, 0], vae: vaeRef }), 0];
+  if (image && snapback) {
+    output = [graph.add('Ideogram46Snapback', { image: output, reference: originals[0], ...restoration }), 0];
+  }
+  graph.add('SaveImage', { images: output, filename_prefix: 'orime_ideogram_4_6' });
+  return graph.prompt;
+}
+
 const FAMILY_SPECS = {
+  'ideogram-4.6': IDEOGRAM_SPEC,
+  'ideogram4.6': IDEOGRAM_SPEC,
+  'ideogram-46': IDEOGRAM_SPEC,
+  ideogram46: IDEOGRAM_SPEC,
   'unlimited-svg': UNLIMITED_SVG_SPEC,
   unlimited_svg: UNLIMITED_SVG_SPEC,
   unlimitedsvg: UNLIMITED_SVG_SPEC,

@@ -99,6 +99,9 @@ export function compositeMasked(original, { image, mask, width, height }) {
     )?.[0] || add("LoadImage", { image: name });
   const imageId = loader(image),
     maskId = loader(mask);
+  for (const node of Object.values(graph)) {
+    if (node.class_type === "Ideogram46Snapback") node.inputs.mask ??= [maskId, 1];
+  }
   for (const n of Object.values(graph).filter(
     (n) => n.class_type === "SaveImage",
   )) {
