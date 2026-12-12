@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { transform } from "esbuild";
 import React from "react";
+import * as icons from "lucide-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as apiModule from "../frontend/api.mjs";
 
@@ -21,6 +22,7 @@ async function loadResultPreview() {
   });
   const modules = {
     react: React,
+    "lucide-react": icons,
     "./api.mjs": apiModule,
   };
   const module = { exports: {} };
@@ -60,6 +62,19 @@ test("ResultPreview renders raster and SVG previews safely without hook or scope
   assert.match(pngMarkup, /SVGに変換/);
   assert.match(pngMarkup, /編集に使う/);
   assert.doesNotMatch(pngMarkup, /svg-preview-frame/);
+  assert.doesNotMatch(pngMarkup, /次の画像/);
+
+  const first = renderToStaticMarkup(
+    React.createElement(ResultPreview, {
+      image: { filename: "one.png" },
+      index: 0,
+      count: 3,
+      onNavigate() {},
+    }),
+  );
+  assert.match(first, /<button(?=[^>]*前の画像)[^>]*disabled/);
+  assert.match(first, /<button(?=[^>]*次の画像)(?![^>]*disabled)/);
+  assert.match(first, /1 \/ 3/);
 
   const svgMarkup = renderToStaticMarkup(
     React.createElement(ResultPreview, {

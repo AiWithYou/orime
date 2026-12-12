@@ -1,8 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, X, Download } from "lucide-react";
 import { imageURL, isSvgImage } from "./api.mjs";
 
 export default function ResultPreview({
   image,
+  index = 0,
+  count = 1,
+  onNavigate,
   onClose,
   onAdopt,
   onConvertToSvg,
@@ -15,6 +19,8 @@ export default function ResultPreview({
   const [code, setCode] = useState(null);
   const [copied, setCopied] = useState(false);
   const [pending, setPending] = useState(false);
+  const previous = !pending && index > 0;
+  const next = !pending && index + 1 < count;
   const [error, setError] = useState("");
   useEffect(() => {
     const element = dialog.current;
@@ -62,6 +68,7 @@ export default function ResultPreview({
   }
   const picture = (
     <img
+      key={url}
       src={url}
       alt="生成結果"
       onError={() =>
@@ -75,11 +82,57 @@ export default function ResultPreview({
       className="result-preview"
       aria-label="生成結果"
       onClose={onClose}
+      onKeyDown={(e) => {
+        if (
+          e.target.tagName === "SELECT" ||
+          e.ctrlKey ||
+          e.metaKey ||
+          e.altKey ||
+          e.shiftKey ||
+          showCode
+        )
+          return;
+        if (
+          (e.key === "ArrowLeft" && previous) ||
+          (e.key === "ArrowRight" && next)
+        ) {
+          e.preventDefault();
+          onNavigate(e.key === "ArrowLeft" ? -1 : 1);
+        }
+      }}
     >
       <div className="dialog-heading">
         <h2>生成結果</h2>
-        <button autoFocus onClick={() => dialog.current.close()}>
-          閉じる
+        {count > 1 && (
+          <div className="preview-nav">
+            <button
+              aria-label="前の画像"
+              title="前の画像 (←)"
+              disabled={!previous}
+              onClick={() => onNavigate(-1)}
+            >
+              <ChevronLeft size={18} />
+            </button>
+            <span aria-live="polite">
+              {index + 1} / {count}
+            </span>
+            <button
+              aria-label="次の画像"
+              title="次の画像 (→)"
+              disabled={!next}
+              onClick={() => onNavigate(1)}
+            >
+              <ChevronRight size={18} />
+            </button>
+          </div>
+        )}
+        <button
+          autoFocus
+          aria-label="閉じる"
+          title="閉じる (Esc)"
+          onClick={() => dialog.current.close()}
+        >
+          <X size={18} />
         </button>
       </div>
       {svg ? (
@@ -140,6 +193,7 @@ export default function ResultPreview({
       {error && <p role="alert">{error}</p>}
       <div className="preview-actions">
         <a href={url} download={image.filename}>
+          <Download size={15} />
           {svg ? "SVGを保存" : "画像を保存"}
         </a>
         {!svg && onConvertToSvg && (

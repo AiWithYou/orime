@@ -54,6 +54,7 @@ async function createAppHarness({
   let stateIndex = 0, refIndex = 0, effectIndex = 0;
   const react = {
     createElement: (type, props, ...children) => ({ type, props, children }),
+    useMemo: (factory) => factory(),
     useEffect: (effect) => { effects[effectIndex++] = effect; },
     useState(initial) {
       const i = stateIndex++;
@@ -105,6 +106,15 @@ async function createAppHarness({
     fetch,
     FileReader: class {
       readAsDataURL(blob) { this.result = "data:" + blob.type; this.onload(); }
+    },
+    Image: class {
+      width = 640;
+      height = 480;
+      set src(value) {
+        if (value === "data:image/broken") return this.onerror();
+        if (value === "data:image/oversized") this.width = 50000;
+        this.onload();
+      }
     },
     localStorage: { getItem: () => null, setItem() {} },
     module: { exports: {} }, exports: {}, Set, structuredClone,
@@ -587,6 +597,92 @@ function visibleText(node) {
   if (node?.children) return visibleText(node.children);
   return typeof node === "string" || typeof node === "number" ? String(node) : "";
 }
+
+test("local image import validates before replacing work and archives text-only graphs", async () => {
+  const h = await createAppHarness();
+  const app = attachBuiltRecipe(h, createFixtureBridge());
+  const original = app.refs.workflow.current;
+  const open = (type) => elements(h.render().tree).find((e) => e.props?.onDimensions)
+    .props.onOpenFile({ type, size: 2048 });
+  app.setters.setSource("keep.png");
+  app.setters.setMaskSource("mask.png");
+  for (const type of ["image/broken", "image/oversized"]) {
+    await open(type);
+    const { values, refs } = h.render();
+    assert.match(values.error, type.endsWith("broken") ? /読み込めません/ : /21MP/);
+    assert.equal(values.source, "keep.png");
+    assert.equal(values.maskSource, "mask.png");
+    assert.equal(refs.workflow.current, original);
+    assert.equal(h.posts.length, 0);
+  }
+  app.setters.setSource(null);
+  app.setters.setMaskSource(null);
+  await open("image/png");
+  const { values, refs } = h.render();
+  assert.equal(values.error, "");
+  assert.equal(values.source, "data:image/png");
+  assert.equal(h.posts.length, 1);
+  assert.equal(refs.workflow.current, null);
+  assert.equal(refs.dirty.current, true);
+});
+
+test("only the current text generation appears on the stage and never becomes an input", async () => {
+  const h = await createAppHarness({ submit: async () => ({ prompt_id: "mine" }) });
+  const app = attachBuiltRecipe(h, createFixtureBridge());
+  const old = { id: "old", status: "完了", images: [{ filename: "old.png" }] };
+  const canvas = () => elements(h.render().tree).find((e) => e.props?.onDimensions).props;
+  app.setters.setJobs([old]);
+  assert.equal(canvas().result, null);
+  assert.deepEqual(Array.from(canvas().frameSize), [1024, 1024]);
+  await h.render().generate();
+  const complete = {
+    ...h.render().values.jobs[0],
+    status: "完了",
+    images: [{ filename: "temp.png", type: "temp" }, { filename: "out.png", type: "output" }],
+  };
+  app.setters.setJobs([old, complete]);
+  assert.equal(canvas().result.image.filename, "out.png");
+  assert.equal(canvas().source, null);
+  await h.render().save();
+  assert.equal(h.uploads.length, 0);
+  canvas().onDismissResult();
+  assert.equal(canvas().result, null);
+  await h.render().newRecipe();
+  const edit = recipeModule.buildRecipe("sdxl", { image: "original.png", mask: "mask.png" });
+  attachBuiltRecipe(h, createFixtureBridge(edit));
+  app.refs.imageBindings.current = recipeImageBindings(edit, "original.png", "mask.png");
+  app.refs.canvas.current.hasMask = () => true;
+  app.setters.setInfo(Object.fromEntries(Object.values(edit).map((node) => [node.class_type, {}])));
+  app.setters.setSource("original.png");
+  app.setters.setMaskSource("mask.png");
+  await h.render().generate();
+  assert.equal(h.render().values.error, "");
+  app.setters.setJobs([complete]);
+  assert.equal(canvas().result, null);
+  assert.equal(canvas().source, "original.png");
+  assert.equal(canvas().maskSource, "mask.png");
+});
+
+test("preview navigation follows image order and keeps its selection when jobs arrive", async () => {
+  const h = await createAppHarness();
+  const job = (id, ...names) => ({ id, status: "完了", images: names.map((filename) => ({ filename })) });
+  const jobs = [job("one", "a.png", "b.svg"), job("empty"), job("two", "c.png")];
+  h.render().setters.setJobs(jobs);
+  const all = () => elements(h.render().tree);
+  const dialog = () => all().find((n) => n.props?.onConvertToSvg)?.props;
+  all().filter((n) => n.props?.title === "生成結果を拡大")[1].props.onClick();
+  assert.equal(dialog().image.filename, "b.svg");
+  assert.equal(dialog().count, 3);
+  h.render().setters.setJobs([job("new", "d.png"), ...jobs]);
+  assert.equal(dialog().image.filename, "b.svg");
+  assert.equal(dialog().index, 2);
+  dialog().onNavigate(1);
+  assert.equal(dialog().image.filename, "c.png");
+  dialog().onNavigate(-1);
+  assert.equal(dialog().image.filename, "b.svg");
+  dialog().onClose();
+  assert.equal(dialog(), undefined);
+});
 
 test("Ideogram inspector applies size tiers, guards topology and uploads each reference once", async () => {
   const h = await createAppHarness();

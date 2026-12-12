@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Save,
@@ -10,7 +10,12 @@ import {
   Upload,
   Square,
   RotateCcw,
-  Check,
+  Pencil,
+  PanelRight,
+  PanelsTopLeft,
+  Workflow,
+  History,
+  Layers,
   SlidersHorizontal,
 } from "lucide-react";
 import Canvas from "./Canvas.jsx";
@@ -165,6 +170,8 @@ function ReferenceThumbnail({ reference, number, locked, onRemove }) {
 
 function App({ onShutdown } = {}) {
   const [preview, setPreview] = useState(null);
+  const [resultJob, setResultJob] = useState(null);
+  const [historyHidden, setHistoryHidden] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [controlSearch, setControlSearch] = useState("");
   const [maskSource, setMaskSource] = useState(null);
@@ -216,7 +223,40 @@ function App({ onShutdown } = {}) {
   const fixedSize = autoSize || (!!source && family === "sdxl");
   const svgRecipe = family === "unlimited-svg" && !custom;
   const svgBackend = detectUnlimitedSvgBackend(info);
+  const history = useMemo(
+    () =>
+      jobs.map((job) => ({
+        ...job,
+        label:
+          families.find(([id]) => id === job.family)?.[1].split(" (")[0] ??
+          job.family,
+        images: (job.images || []).map((image, i) => ({
+          image,
+          key: job.id + ":" + i,
+          url: imageURL(image),
+          svg: isSvgImage(image),
+        })),
+      })),
+    [jobs],
+  );
+  const outputs = useMemo(
+    () => history.flatMap((job) => job.images),
+    [history],
+  );
+  const previewIndex = preview
+    ? outputs.findIndex((item) => item.key === preview)
+    : -1;
+  const results =
+    !source && resultJob
+      ? history.find((job) => job.id === resultJob && job.status === "完了")
+          ?.images
+      : null;
+  const result =
+    results?.find(({ image }) => image.type === "output") ??
+    results?.[0] ??
+    null;
   const update = (key, value) => {
+    if (key === "width" || key === "height") setResultJob(null);
     changed.current.add(key);
     setSettings((s) => ({ ...s, [key]: value }));
   };
@@ -389,6 +429,7 @@ function App({ onShutdown } = {}) {
     }
   }
   function clearBindings() {
+    setResultJob(null);
     bindings.current = [];
     imageBindings.current = [];
     changed.current.clear();
@@ -820,6 +861,7 @@ function App({ onShutdown } = {}) {
   }
   async function switchMode(next) {
     if (next === mode) return;
+    setShowHistory(false);
     setError("");
     try {
       if (next === "nodes") {
@@ -903,6 +945,7 @@ function App({ onShutdown } = {}) {
         },
       });
       if (!result.prompt_id) throw Error(JSON.stringify(result));
+      setResultJob(source ? null : result.prompt_id);
       setJobs((j) => [
         {
           id: result.prompt_id,
@@ -980,8 +1023,10 @@ function App({ onShutdown } = {}) {
     }
   }
   function newSource(value, applyEditDefaults = true) {
+    setResultJob(null);
+    setCompare(false);
     setMaskSource(null);
-    setSourceSize(null);
+    if (value !== source) setSourceSize(null);
     setSource(value);
     if (!workflow.current) {
       if (applyEditDefaults && value && !source)
@@ -994,36 +1039,48 @@ function App({ onShutdown } = {}) {
     const response = await fetch(imageURL(image));
     if (!response.ok)
       throw Error("画像を読み込めません。保存先を確認してください。");
-    const blob = normalizeImageBlob(image, await response.blob());
+    return readImageData(normalizeImageBlob(image, await response.blob()));
+  }
+  async function readImageData(blob) {
     const data = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
       reader.onerror = () => reject(Error("画像を読み込めませんでした"));
       reader.readAsDataURL(blob);
     });
-    if (typeof Image === "function") {
-      await new Promise((resolve, reject) => {
-        const probe = new Image();
-        probe.onload = () => {
-          if (probe.width < 1 || probe.height < 1)
-            reject(Error("画像の幅と高さは1ピクセル以上にしてください。"));
-          else if (probe.width * probe.height > 21_000_000)
-            reject(Error("編集画像は21MP以下にしてください。"));
-          else resolve();
-        };
-        probe.onerror = () =>
-          reject(
-            Error(
-              "画像を読み込めませんでした。PNG・JPEGなどの画像を選んでください。",
-            ),
-          );
-        probe.src = data;
-      });
-    }
+    await new Promise((resolve, reject) => {
+      const probe = new Image();
+      probe.onload = () => {
+        if (probe.width < 1 || probe.height < 1)
+          reject(Error("画像の幅と高さは1ピクセル以上にしてください。"));
+        else if (probe.width * probe.height > 21_000_000)
+          reject(Error("編集画像は21MP以下にしてください。"));
+        else resolve();
+      };
+      probe.onerror = () =>
+        reject(
+          Error(
+            "画像を読み込めませんでした。PNG・JPEGなどの画像を選んでください。",
+          ),
+        );
+      probe.src = data;
+    });
     return data;
   }
-  async function adopt(image, applyEditDefaults = true) {
-    const data = await fetchImageData(image);
+  async function openFile(file) {
+    if (!file?.type.startsWith("image/")) return;
+    try {
+      if (file.size > 64 * 1024 * 1024)
+        throw Error("画像は64MB以下にしてください。");
+      await startEdit(await readImageData(file));
+    } catch (error) {
+      setError(error.message);
+    }
+  }
+  async function adopt(image) {
+    await startEdit(await fetchImageData(image));
+  }
+  async function startEdit(data) {
     if (
       !custom &&
       workflow.current &&
@@ -1036,8 +1093,8 @@ function App({ onShutdown } = {}) {
         dirty.current = true;
       }
     }
-    newSource(data, applyEditDefaults);
-    setCompare(false);
+    setError("");
+    newSource(data);
     setShowHistory(false);
   }
   async function convertToSvg(image) {
@@ -1045,7 +1102,6 @@ function App({ onShutdown } = {}) {
     if (!(await selectFamily("unlimited-svg")))
       throw Error("SVG変換レシピに切り替えられませんでした。");
     newSource(data, false);
-    setCompare(false);
     setShowHistory(false);
     setMode("canvas");
   }
@@ -1096,6 +1152,12 @@ function App({ onShutdown } = {}) {
     ["lora", "MOSS 画像編集用LoRA", "LoraLoaderModelOnly", "lora_name"],
   ];
   useEffect(() => {
+    const mobile = window.matchMedia("(max-width: 760px)");
+    const closeHistory = () => setShowHistory(false);
+    mobile.addEventListener("change", closeHistory);
+    return () => mobile.removeEventListener("change", closeHistory);
+  }, []);
+  useEffect(() => {
     const handler = (event) => {
       if (event.key === "Escape") {
         if (dialog) {
@@ -1106,20 +1168,27 @@ function App({ onShutdown } = {}) {
           setToolsOpen(false);
           return;
         }
+        if (showHistory && !preview) {
+          setShowHistory(false);
+          return;
+        }
       }
-      if (mode !== "canvas" || dialog || toolsOpen || preview) return;
+      if (mode !== "canvas" || dialog || toolsOpen || preview || showHistory)
+        return;
       const action = shortcutAction(event);
       if (!action) return;
       event.preventDefault();
       if (action === "generate" && connected && ready && !busy) generate();
       if (action === "save" && ready && !busy) save();
+      if (!source) return;
       if (
         svgRecipe &&
-        ["brush", "erase", "undo", "smaller", "larger"].includes(action)
+        ["brush", "erase", "undo", "redo", "smaller", "larger"].includes(action)
       )
         return;
-      if (action === "brush" || action === "erase") setTool(action);
+      if (["brush", "erase", "hand"].includes(action)) setTool(action);
       if (action === "undo") canvas.current?.undo();
+      if (action === "redo") canvas.current?.redo();
       if (action === "fit") canvas.current?.fit();
       if (action === "smaller") setBrush((v) => Math.max(4, v - 4));
       if (action === "larger") setBrush((v) => Math.min(180, v + 4));
@@ -1131,19 +1200,37 @@ function App({ onShutdown } = {}) {
     <main>
       <header>
         <h1 title="Orime — ComfyUI Canvas">
+          <svg
+            width="26"
+            height="26"
+            viewBox="0 0 28 28"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path d="M2 9 14 2l12 7-12 7z" fill="currentColor" />
+            <path
+              d="m2 13 12 7 12-7v4l-12 7-12-7z"
+              fill="currentColor"
+              opacity=".55"
+            />
+          </svg>
           Orime <small className="brand-description">ComfyUI Canvas</small>
         </h1>
         <div className="mode-switch">
           <button
             className={mode === "canvas" ? "active" : ""}
+            aria-pressed={mode === "canvas"}
             onClick={() => switchMode("canvas")}
           >
+            <PanelsTopLeft size={16} />
             キャンバス
           </button>
           <button
             className={mode === "nodes" ? "active" : ""}
+            aria-pressed={mode === "nodes"}
             onClick={() => switchMode("nodes")}
           >
+            <Workflow size={16} />
             ノード
           </button>
         </div>
@@ -1157,18 +1244,35 @@ function App({ onShutdown } = {}) {
             <SlidersHorizontal size={18} />
             画像ツール
           </button>
-          <button disabled={busy} onClick={save}>
+          <button
+            disabled={busy}
+            onClick={save}
+            title="ワークフロー・下書きを保存 (Ctrl+S)"
+          >
             <Save size={18} />
             保存
           </button>
-          <button onClick={() => setDialog(true)}>
+          <button onClick={() => setDialog(true)} title="設定">
             <Settings size={18} />
             設定
           </button>
+          {mode === "canvas" && (
+            <button
+              className="history-toggle"
+              aria-controls="history"
+              aria-expanded={!historyHidden}
+              title={historyHidden ? "履歴を表示" : "履歴を折りたたむ"}
+              onClick={() => setHistoryHidden((value) => !value)}
+            >
+              <PanelRight size={18} />
+            </button>
+          )}
           <ShutdownButton onStopped={onShutdown} />
         </div>
       </header>
-      <div className={"workspace " + (mode === "nodes" ? "node-mode" : "")}>
+      <div
+        className={`workspace${mode === "nodes" ? " node-mode" : ""}${historyHidden ? " history-hidden" : ""}`}
+      >
         <aside className="inspector">
           <div className="inspector-fields">
             {!custom && (
@@ -1196,6 +1300,7 @@ function App({ onShutdown } = {}) {
                     "モデルファイルを選択"
                   }
                 >
+                  <Layers size={15} />
                   <span>
                     {settings.checkpoint ||
                       settings.unet ||
@@ -1432,6 +1537,13 @@ function App({ onShutdown } = {}) {
                             }
                             onClick={() => applyPreset(preset)}
                           >
+                            <i
+                              aria-hidden="true"
+                              style={{
+                                width: (18 * w) / Math.max(w, h),
+                                height: (18 * h) / Math.max(w, h),
+                              }}
+                            />
                             {label}
                           </button>
                         );
@@ -1770,7 +1882,6 @@ function App({ onShutdown } = {}) {
             )}
           </div>
           <div className="inspector-actions">
-            {" "}
             <button
               className="primary generate"
               title="生成する (Ctrl+Enter)"
@@ -1779,6 +1890,7 @@ function App({ onShutdown } = {}) {
             >
               <Sparkles size={21} />
               {busy ? (activeJob && progress) || "生成中…" : "生成する"}
+              {!busy && <kbd aria-hidden="true">Ctrl ↵</kbd>}
             </button>
             {activeJob && (
               <button onClick={() => cancel(activeJob)}>
@@ -1790,12 +1902,26 @@ function App({ onShutdown } = {}) {
         </aside>
         <Canvas
           ref={canvas}
+          frameSize={
+            custom || svgRecipe ? null : [settings.width, settings.height]
+          }
+          result={result}
+          onPreview={() => setPreview(result.key)}
+          onAdopt={() => adopt(result.image).catch(fail)}
+          onDismissResult={() => setResultJob(null)}
           maskEnabled={!svgRecipe}
-          pasteActive={mode === "canvas" && !dialog && !toolsOpen && !preview}
+          pasteActive={
+            mode === "canvas" &&
+            !dialog &&
+            !toolsOpen &&
+            !preview &&
+            !showHistory
+          }
           source={source}
           maskSource={maskSource}
           onDimensions={setSourceSize}
           onSource={newSource}
+          onOpenFile={openFile}
           onRemove={async () => {
             try {
               await archive();
@@ -1816,9 +1942,14 @@ function App({ onShutdown } = {}) {
           compare={compare}
           setCompare={setCompare}
         />
-        <aside className={"history " + (showHistory ? "mobile-open" : "")}>
+        <aside
+          id="history"
+          className={"history " + (showHistory ? "mobile-open" : "")}
+        >
           <h2>
+            <History size={16} />
             履歴
+            {!!jobs.length && <small>{jobs.length}</small>}
             <button
               className="mobile-only"
               onClick={() => setShowHistory(false)}
@@ -1828,12 +1959,12 @@ function App({ onShutdown } = {}) {
             </button>
           </h2>
           {jobs.length === 0 && (
-            <p className="history-empty">まだ生成履歴はありません</p>
+            <p className="history-empty">まだ履歴はありません</p>
           )}
-          {jobs.map((job) => (
+          {history.map((job) => (
             <article key={job.id}>
               <span className="job-meta">
-                <span>{job.family}</span>
+                <span>{job.label}</span>
                 <em className={"status-badge " + statusTone(job.status)}>
                   {job.status}
                 </em>
@@ -1844,25 +1975,31 @@ function App({ onShutdown } = {}) {
                   停止
                 </button>
               )}
-              {(job.images || []).map((image, i) => (
-                <div key={i}>
+              {job.images.map(({ image, key, url, svg }) => (
+                <div key={key}>
                   <button
-                    className={isSvgImage(image) ? "thumb thumb-svg" : "thumb"}
+                    className={svg ? "thumb thumb-svg" : "thumb"}
                     title="生成結果を拡大"
-                    onClick={() => setPreview(image)}
+                    onClick={() => setPreview(key)}
+                    aria-current={result?.key === key ? "true" : undefined}
                   >
-                    <img src={imageURL(image)} alt={job.prompt || "生成結果"} />
+                    <img
+                      loading="lazy"
+                      src={url}
+                      alt={job.prompt || "生成結果"}
+                    />
                   </button>
                   <div className="result-actions">
                     <button
                       title="編集に使う"
                       onClick={() => adopt(image).catch(fail)}
                     >
-                      <Check size={15} />
+                      <Pencil size={13} />
+                      編集に使う
                     </button>
                     <a
-                      title={isSvgImage(image) ? "SVGを保存" : "画像を保存"}
-                      href={imageURL(image)}
+                      title={svg ? "SVGを保存" : "画像を保存"}
+                      href={url}
                       download={image.filename}
                     >
                       <Download size={15} />
@@ -1870,29 +2007,33 @@ function App({ onShutdown } = {}) {
                   </div>
                 </div>
               ))}
-              <p>{job.prompt}</p>
+              {job.prompt && <p title={job.prompt}>{job.prompt}</p>}
               {job.error && (
                 <details className="job-error">
                   <summary>失敗の詳細</summary>
                   <span>{job.error}</span>
                 </details>
               )}
-              <button
-                title="このワークフローを開く"
-                onClick={async () => {
-                  try {
-                    await loadForeign(
-                      job.workflow?.nodes ? job.workflow : job.api,
-                    );
-                    setMode("nodes");
-                  } catch (e) {
-                    fail(e);
-                  }
-                }}
-              >
-                <RotateCcw size={14} />
-                再編集
-              </button>
+              {(job.workflow?.nodes || job.api) && (
+                <button
+                  className="reopen"
+                  title="このワークフローを開く"
+                  onClick={async () => {
+                    try {
+                      await loadForeign(
+                        job.workflow?.nodes ? job.workflow : job.api,
+                      );
+                      setMode("nodes");
+                      setShowHistory(false);
+                    } catch (e) {
+                      fail(e);
+                    }
+                  }}
+                >
+                  <RotateCcw size={14} />
+                  ノードで開く
+                </button>
+              )}
             </article>
           ))}
         </aside>
@@ -1917,21 +2058,30 @@ function App({ onShutdown } = {}) {
       )}
       <footer>
         <span className={"status-dot " + (connected ? "online" : "")} />
-        {(busy && activeJob && progress) || message}
-        <button
-          className="mobile-only history-toggle"
-          onClick={() => setShowHistory((v) => !v)}
-        >
-          履歴
-        </button>
+        <span className="status-message" role="status">
+          {(busy && activeJob && progress) || message}
+        </span>
+        {mode === "canvas" && (
+          <button
+            className="mobile-only"
+            aria-controls="history"
+            aria-expanded={showHistory}
+            onClick={() => setShowHistory((v) => !v)}
+          >
+            <History size={15} />
+            履歴
+          </button>
+        )}
         <span className="footer-right">
           {ready ? "ノード連携準備完了" : ""}
         </span>
       </footer>
-      {preview && (
+      {previewIndex !== -1 && (
         <ResultPreview
-          key={imageURL(preview)}
-          image={preview}
+          image={outputs[previewIndex].image}
+          index={previewIndex}
+          count={outputs.length}
+          onNavigate={(step) => setPreview(outputs[previewIndex + step].key)}
           onClose={() => setPreview(null)}
           onAdopt={adopt}
           onConvertToSvg={convertToSvg}

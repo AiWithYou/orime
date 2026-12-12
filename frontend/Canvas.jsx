@@ -1,6 +1,7 @@
 import React, {
   useRef,
   useEffect,
+  useLayoutEffect,
   useImperativeHandle,
   forwardRef,
   useState,
@@ -13,23 +14,38 @@ import {
   Undo2,
   Trash2,
   Eraser,
-  Scan,
+  Brush,
+  Hand,
+  Redo2,
+  Expand,
+  Pencil,
   Maximize,
   X,
   Eye,
   EyeOff,
 } from "lucide-react";
 import { maskAlpha } from "./graph.mjs";
-import { clampZoom } from "./editor-controls.mjs";
+import {
+  clampZoom,
+  fitScale,
+  zoomOffset,
+  MaskHistory,
+} from "./editor-controls.mjs";
 
 export default forwardRef(function Canvas(
   {
     source,
+    frameSize,
+    result,
+    onDismissResult,
+    onPreview,
+    onAdopt,
     pasteActive,
     maskEnabled = true,
     maskSource,
     onDimensions,
     onSource,
+    onOpenFile,
     onRemove,
     onError,
     tool,
@@ -45,19 +61,47 @@ export default forwardRef(function Canvas(
     mask = useRef(),
     box = useRef(),
     file = useRef(),
-    undo = useRef([]),
-    drawing = useRef(false),
+    history = useRef(),
+    drawing = useRef(null),
+    pan = useRef(null),
+    scrollTarget = useRef(null),
+    cursor = useRef(),
     last = useRef(),
     loaded = useRef(false),
     dragDepth = useRef(0);
   const [size, setSize] = useState([1024, 1024]),
-    [zoom, setZoom] = useState(1),
-    [fit, setFit] = useState(0.5),
+    [zoom, setZoom] = useState(null),
+    [viewport, setViewport] = useState([0, 0]),
+    [canUndo, setCanUndo] = useState(false),
+    [canRedo, setCanRedo] = useState(false),
     [painted, setPainted] = useState(false),
     [dragging, setDragging] = useState(false),
-    [cursor, setCursor] = useState(null);
+    [panning, setPanning] = useState(false);
+  const fit = fitScale(size, viewport);
+  const scale = zoom ?? fit;
+  const hand = tool === "hand" || !maskEnabled;
+
+  function maskContext() {
+    return mask.current.getContext("2d", { willReadFrequently: true });
+  }
+  function updateHistory() {
+    setCanUndo(history.current.canUndo);
+    setCanRedo(history.current.canRedo);
+  }
+  function resetMask() {
+    history.current = new MaskHistory();
+    updateHistory();
+    drawing.current = null;
+    setPainted(false);
+    setCompare(false);
+  }
   useEffect(() => {
     loaded.current = false;
+    resetMask();
+    setZoom(null);
+    pan.current = null;
+    setPanning(false);
+    hideCursor();
     if (!source) return;
     let active = true;
     const image = new Image();
@@ -80,14 +124,11 @@ export default forwardRef(function Canvas(
         c.height = image.height;
       }
       base.current.getContext("2d").drawImage(image, 0, 0);
-      undo.current = [];
-      setPainted(false);
-      setZoom(1);
       if (maskSource) {
         const saved = new Image();
         saved.onload = () => {
           if (!active) return;
-          const context = mask.current.getContext("2d");
+          const context = maskContext();
           context.drawImage(saved, 0, 0, image.width, image.height);
           const pixels = context.getImageData(0, 0, image.width, image.height);
           let any = false;
@@ -130,29 +171,91 @@ export default forwardRef(function Canvas(
     };
   }, [source, maskSource]);
   useEffect(() => {
-    const observer = new ResizeObserver(([e]) =>
-      setFit(
-        Math.max(
-          0.05,
-          Math.min(
-            (e.contentRect.width - 32) / size[0],
-            (e.contentRect.height - 64) / size[1],
-            1,
-          ),
-        ),
-      ),
-    );
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      if (width && height) setViewport([width, height]);
+    });
     observer.observe(box.current);
     return () => observer.disconnect();
-  }, [size]);
-  async function load(f) {
-    if (!f?.type.startsWith("image/")) return;
-    if (f.size > 64 * 1024 * 1024)
-      return onError(Error("画像は64MB以下にしてください"));
-    const reader = new FileReader();
-    reader.onload = () => onSource(reader.result);
-    reader.readAsDataURL(f);
+  }, []);
+
+  function zoomTo(value, x, y) {
+    if (!loaded.current || drawing.current !== null || pan.current) return;
+    const next = clampZoom(value, fit);
+    if (next === scale) return;
+    const view = box.current;
+    const { clientWidth: w, clientHeight: h } = view;
+    scrollTarget.current = [
+      zoomOffset(
+        w,
+        size[0] * scale,
+        size[0] * next,
+        view.scrollLeft,
+        x ?? w / 2,
+      ),
+      zoomOffset(
+        h,
+        size[1] * scale,
+        size[1] * next,
+        view.scrollTop,
+        y ?? h / 2,
+      ),
+    ];
+    hideCursor();
+    setZoom(next);
   }
+  useLayoutEffect(() => {
+    if (scrollTarget.current) {
+      box.current.scrollTo(...scrollTarget.current);
+      scrollTarget.current = null;
+    }
+  }, [zoom]);
+  useEffect(() => {
+    if (!source) return;
+    const view = box.current;
+    function wheel(e) {
+      if (!(e.ctrlKey || e.metaKey) || !e.deltaY) return;
+      e.preventDefault();
+      const rect = view.getBoundingClientRect();
+      zoomTo(
+        scale * (e.deltaY < 0 ? 1.2 : 1 / 1.2),
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+      );
+    }
+    view.addEventListener("wheel", wheel, { passive: false });
+    return () => view.removeEventListener("wheel", wheel);
+  }, [source, size, scale, fit]);
+
+  function startPan(e) {
+    if (
+      !source ||
+      pan.current ||
+      drawing.current !== null ||
+      !(e.button === 1 || (hand && e.button === 0))
+    )
+      return;
+    e.preventDefault();
+    const view = box.current;
+    view.setPointerCapture(e.pointerId);
+    pan.current = {
+      id: e.pointerId,
+      x: e.clientX + view.scrollLeft,
+      y: e.clientY + view.scrollTop,
+    };
+    hideCursor();
+    setPanning(true);
+  }
+  function movePan(e) {
+    if (pan.current?.id !== e.pointerId) return;
+    box.current.scrollTo(pan.current.x - e.clientX, pan.current.y - e.clientY);
+  }
+  function endPan(e) {
+    if (pan.current?.id !== e.pointerId) return;
+    pan.current = null;
+    setPanning(false);
+  }
+
   useEffect(() => {
     if (!pasteActive) return;
     function paste(event) {
@@ -173,12 +276,12 @@ export default forwardRef(function Canvas(
           ?.getAsFile();
       if (file) {
         event.preventDefault();
-        load(file);
+        onOpenFile(file);
       }
     }
     window.addEventListener("paste", paste);
     return () => window.removeEventListener("paste", paste);
-  }, [pasteActive, onSource, onError]);
+  }, [pasteActive, onOpenFile]);
 
   function point(e) {
     const r = mask.current.getBoundingClientRect();
@@ -188,11 +291,12 @@ export default forwardRef(function Canvas(
     ];
   }
   function stroke(e) {
-    if (!drawing.current) return;
+    if (drawing.current?.id !== e.pointerId) return;
     const p = point(e),
-      c = mask.current.getContext("2d");
-    c.globalCompositeOperation =
-      tool === "erase" ? "destination-out" : "source-over";
+      c = maskContext();
+    c.globalCompositeOperation = drawing.current.erase
+      ? "destination-out"
+      : "source-over";
     c.strokeStyle = "#a8e6cf";
     c.lineWidth = brush;
     c.lineCap = "round";
@@ -202,23 +306,30 @@ export default forwardRef(function Canvas(
     c.lineTo(...p);
     c.stroke();
     last.current = p;
-    if (tool === "brush") setPainted(true);
+  }
+  function snapshot() {
+    return maskContext().getImageData(0, 0, ...size);
+  }
+  function rememberMask() {
+    history.current.push(snapshot());
+    updateHistory();
   }
   function start(e) {
-    if (!source || !["brush", "erase"].includes(tool)) return;
+    if (
+      hand ||
+      !loaded.current ||
+      e.button !== 0 ||
+      drawing.current ||
+      pan.current
+    )
+      return;
+    if (tool === "erase" && !painted) return;
     setCompare(false);
     mask.current.setPointerCapture(e.pointerId);
-    undo.current.push(
-      mask.current.getContext("2d").getImageData(0, 0, ...size),
-    );
-    const limit = Math.max(
-      1,
-      Math.min(12, Math.floor((64 * 1024 * 1024) / (size[0] * size[1] * 4))),
-    );
-    while (undo.current.length > limit) undo.current.shift();
-    drawing.current = true;
+    rememberMask();
+    drawing.current = { id: e.pointerId, erase: tool === "erase" };
     last.current = point(e);
-    const c = mask.current.getContext("2d");
+    const c = maskContext();
     c.globalCompositeOperation =
       tool === "erase" ? "destination-out" : "source-over";
     c.fillStyle = "#a8e6cf";
@@ -227,40 +338,53 @@ export default forwardRef(function Canvas(
     c.fill();
     if (tool === "brush") setPainted(true);
   }
-  function undoMask() {
-    const previous = undo.current.pop();
-    if (previous) mask.current.getContext("2d").putImageData(previous, 0, 0);
-    refreshPainted();
+  function restoreMask(direction) {
+    if (
+      !loaded.current ||
+      drawing.current ||
+      !(direction === "undo" ? canUndo : canRedo)
+    )
+      return;
+    const frame = history.current[direction](snapshot());
+    if (!frame) return;
+    maskContext().putImageData(frame, 0, 0);
+    updateHistory();
+    setCompare(false);
+    refreshPainted(frame);
   }
-  function finishStroke() {
-    if (!drawing.current) return;
-    drawing.current = false;
-    if (tool === "erase") refreshPainted();
+  function finishStroke(e) {
+    if (drawing.current?.id !== e.pointerId) return;
+    if (drawing.current.erase) refreshPainted(snapshot());
+    drawing.current = null;
   }
-  function refreshPainted() {
-    setPainted(
-      mask.current
-        .getContext("2d")
-        .getImageData(0, 0, ...size)
-        .data.some((v, i) => i % 4 === 3 && v),
-    );
-  }
-  function clearMaskWithUndo() {
-    if (!source || !painted) return;
-    undo.current.push(
-      mask.current.getContext("2d").getImageData(0, 0, ...size),
-    );
-    mask.current.getContext("2d").clearRect(0, 0, ...size);
+  function refreshPainted({ data }) {
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i]) return setPainted(true);
+    }
     setPainted(false);
   }
+  function clearMaskWithUndo() {
+    if (!painted || drawing.current) return;
+    rememberMask();
+    maskContext().clearRect(0, 0, ...size);
+    setCompare(false);
+    setPainted(false);
+  }
+  function hideCursor() {
+    if (cursor.current) cursor.current.hidden = true;
+  }
   function updateCursor(e) {
-    if (!mask.current) return;
+    if (!cursor.current || pan.current || e.pointerType === "touch") return;
     const r = mask.current.getBoundingClientRect();
-    setCursor({ x: e.clientX - r.left, y: e.clientY - r.top });
+    const ring = cursor.current;
+    ring.hidden = false;
+    ring.style.left = e.clientX - r.left + "px";
+    ring.style.top = e.clientY - r.top + "px";
   }
   useImperativeHandle(ref, () => ({
-    undo: undoMask,
-    fit: () => setZoom(1),
+    undo: () => restoreMask("undo"),
+    redo: () => restoreMask("redo"),
+    fit: () => setZoom(null),
     hasMask: () => painted,
     async imageBlob(withMask = false, fullMask = false) {
       if (!source) return null;
@@ -275,7 +399,7 @@ export default forwardRef(function Canvas(
       ctx.drawImage(base.current, 0, 0);
       if (withMask) {
         const pixels = ctx.getImageData(0, 0, ...size),
-          m = mask.current.getContext("2d").getImageData(0, 0, ...size);
+          m = snapshot();
         for (let i = 3; i < pixels.data.length; i += 4)
           pixels.data[i] = fullMask ? 0 : maskAlpha(m.data[i]);
         ctx.putImageData(pixels, 0, 0);
@@ -283,149 +407,167 @@ export default forwardRef(function Canvas(
       return new Promise((resolve) => out.toBlob(resolve, "image/png"));
     },
     clearMask() {
-      mask.current.getContext("2d").clearRect(0, 0, ...size);
-      setPainted(false);
+      maskContext().clearRect(0, 0, ...size);
+      resetMask();
     },
     size,
   }));
+  const open = () => file.current.click();
+  const brushSize = Math.max(4, brush * scale);
   return (
-    <>
-      <nav className="tools" aria-label="画像ツール">
-        <button title="画像を読み込む" onClick={() => file.current.click()}>
-          <ImagePlus />
-          <span>
-            画像を
-            <br />
-            読み込む
-          </span>
-        </button>
-        {source && (
-          <button title="画像を外して新しいレシピへ" onClick={onRemove}>
-            <X size={18} />
-            <span>画像を外す</span>
+    <section
+      className={"canvas-space" + (dragging ? " dragging" : "")}
+      aria-label="キャンバス"
+      onDragEnter={(e) => {
+        e.preventDefault();
+        dragDepth.current += 1;
+        setDragging(true);
+      }}
+      onDragOver={(e) => e.preventDefault()}
+      onDragLeave={() => {
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragDepth.current = 0;
+        setDragging(false);
+        onOpenFile(e.dataTransfer.files[0]);
+      }}
+    >
+      {dragging && (
+        <div className="drop-overlay" aria-hidden="true">
+          <span>画像をドロップして読み込む</span>
+        </div>
+      )}
+      <input
+        type="file"
+        accept="image/*"
+        hidden
+        ref={file}
+        onChange={(e) => {
+          onOpenFile(e.target.files[0]);
+          e.target.value = "";
+        }}
+      />
+
+      {source && (
+        <nav className="tools" aria-label="編集ツール">
+          <button title="画像を開く" aria-label="画像を開く" onClick={open}>
+            <ImagePlus />
           </button>
-        )}
-        {maskEnabled && (
-          <>
-            <hr />
-            <button
-              className={tool === "brush" ? "selected" : ""}
-              title="選択ブラシ (B)"
-              aria-label="選択ブラシ"
-              aria-pressed={tool === "brush"}
-              onClick={() => setTool("brush")}
-            >
-              <Scan />
-              <span>
-                選択
-                <br />
-                ブラシ
-              </span>
-            </button>
-            <button
-              className={tool === "erase" ? "selected" : ""}
-              title="消去 (E)"
-              aria-label="消去"
-              aria-pressed={tool === "erase"}
-              onClick={() => setTool("erase")}
-            >
-              <Eraser />
-              <span>消去</span>
-            </button>
-            <button
-              title="マスクを隠す"
-              aria-label="マスクを隠す"
-              aria-pressed={compare}
-              className={compare ? "selected" : ""}
-              disabled={!source}
-              onClick={() => setCompare((value) => !value)}
-            >
-              {compare ? <EyeOff /> : <Eye />}
-              <span>マスク表示</span>
-            </button>
-            <hr />
-            <button
-              title="マスクを元に戻す (Ctrl+Z)"
-              aria-label="マスクを元に戻す"
-              onClick={undoMask}
-            >
-              <Undo2 />
-              <span>元に戻す</span>
-            </button>
-            <button
-              title="マスクを全消去"
-              aria-label="マスクを全消去"
-              disabled={!source || !painted}
-              onClick={clearMaskWithUndo}
-            >
-              <Trash2 />
-              <span>全消去</span>
-            </button>
-          </>
-        )}
-      </nav>
-      <section
-        className={"canvas-space" + (dragging ? " dragging" : "")}
+          <button
+            title="画像を外して新しいレシピへ"
+            aria-label="画像を外す"
+            onClick={onRemove}
+          >
+            <X />
+          </button>
+          <hr />
+          {maskEnabled && (
+            <>
+              <button
+                title="選択ブラシ (B)"
+                aria-label="選択ブラシ"
+                aria-pressed={tool === "brush"}
+                onClick={() => setTool("brush")}
+              >
+                <Brush />
+              </button>
+              <button
+                title="消しゴム (E)"
+                aria-label="消しゴム"
+                aria-pressed={tool === "erase"}
+                onClick={() => setTool("erase")}
+              >
+                <Eraser />
+              </button>
+            </>
+          )}
+          <button
+            title="手のひら (H)"
+            aria-label="手のひら"
+            aria-pressed={hand}
+            onClick={() => setTool("hand")}
+          >
+            <Hand />
+          </button>
+          {maskEnabled && (
+            <>
+              <button
+                title={compare ? "マスクを表示" : "マスクを隠す"}
+                aria-label="マスクを隠す"
+                aria-pressed={compare}
+                disabled={!painted}
+                onClick={() => setCompare(!compare)}
+              >
+                {compare ? <EyeOff /> : <Eye />}
+              </button>
+              <hr />
+              <button
+                title="マスクを元に戻す (Ctrl+Z)"
+                aria-label="マスクを元に戻す"
+                disabled={!canUndo}
+                onClick={() => restoreMask("undo")}
+              >
+                <Undo2 />
+              </button>
+              <button
+                title="マスクをやり直す (Ctrl+Shift+Z)"
+                aria-label="マスクをやり直す"
+                disabled={!canRedo}
+                onClick={() => restoreMask("redo")}
+              >
+                <Redo2 />
+              </button>
+              <button
+                title="マスクを全消去"
+                aria-label="マスクを全消去"
+                disabled={!painted}
+                onClick={clearMaskWithUndo}
+              >
+                <Trash2 />
+              </button>
+            </>
+          )}
+        </nav>
+      )}
+      <div
+        className={`viewport${source && hand ? " hand" : ""}${panning ? " panning" : ""}`}
         ref={box}
-        onWheel={(e) => {
-          if (!source || !(e.ctrlKey || e.metaKey)) return;
-          e.preventDefault();
-          setZoom((z) => clampZoom(z + (e.deltaY < 0 ? 0.15 : -0.15)));
-        }}
-        onDragEnter={(e) => {
-          e.preventDefault();
-          dragDepth.current += 1;
-          setDragging(true);
-        }}
-        onDragOver={(e) => e.preventDefault()}
-        onDragLeave={() => {
-          dragDepth.current = Math.max(0, dragDepth.current - 1);
-          if (dragDepth.current === 0) setDragging(false);
-        }}
-        onDrop={(e) => {
-          e.preventDefault();
-          dragDepth.current = 0;
-          setDragging(false);
-          load(e.dataTransfer.files[0]);
-        }}
+        onPointerDown={startPan}
+        onPointerMove={movePan}
+        onPointerUp={endPan}
+        onPointerCancel={endPan}
+        onLostPointerCapture={endPan}
+        onScroll={hideCursor}
       >
-        {dragging && (
-          <div className="drop-overlay" aria-hidden="true">
-            <span>画像をドロップして読み込む</span>
-          </div>
-        )}
-        <input
-          type="file"
-          accept="image/*"
-          hidden
-          ref={file}
-          onChange={(e) => {
-            load(e.target.files[0]);
-            e.target.value = "";
-          }}
-        />
-        {!source && (
-          <button className="dropzone" onClick={() => file.current.click()}>
-            <Download size={48} />
-            <strong>画像をドロップ / Ctrl+Vで貼り付け</strong>
-            {maskEnabled && <span>またはプロンプトから描きはじめる</span>}
-          </button>
-        )}
+        {!source &&
+          (result ? (
+            <button
+              className="stage-result"
+              onClick={onPreview}
+              title="生成結果を拡大"
+            >
+              <img
+                className={result.svg ? "vector" : ""}
+                src={result.url}
+                alt="生成結果"
+              />
+              <Expand size={18} />
+            </button>
+          ) : (
+            <EmptyStage frameSize={frameSize} onOpen={open} />
+          ))}
         <div
           className="image-stage"
-          style={{
-            display: source ? "block" : "none",
-            width: size[0] * fit * zoom,
-            height: size[1] * fit * zoom,
-          }}
+          hidden={!source}
+          style={{ width: size[0] * scale, height: size[1] * scale }}
         >
           <canvas ref={base} />
           <canvas
             className="mask"
-            style={{
-              opacity: compare || !maskEnabled ? 0 : 0.55,
-              pointerEvents: maskEnabled ? "auto" : "none",
-            }}
+            style={{ opacity: compare || !maskEnabled ? 0 : 0.55 }}
             ref={mask}
             onPointerDown={(e) => {
               updateCursor(e);
@@ -437,33 +579,28 @@ export default forwardRef(function Canvas(
             }}
             onPointerUp={finishStroke}
             onPointerCancel={finishStroke}
-            onPointerLeave={() => setCursor(null)}
+            onLostPointerCapture={finishStroke}
+            onPointerLeave={hideCursor}
           />
-          {maskEnabled &&
-            cursor &&
-            source &&
-            ["brush", "erase"].includes(tool) && (
-              <div
-                className={"brush-cursor " + tool}
-                aria-hidden="true"
-                style={{
-                  left: cursor.x,
-                  top: cursor.y,
-                  width: Math.max(4, brush * fit * zoom),
-                  height: Math.max(4, brush * fit * zoom),
-                }}
-              />
-            )}
-        </div>
-        <div className="zoom">
-          {source && (
-            <span className="resolution-pill" title="画像解像度">
-              {size[0]}×{size[1]}
-            </span>
+          {!hand && source && (
+            <div
+              ref={cursor}
+              className={"brush-cursor " + tool}
+              hidden
+              aria-hidden="true"
+              style={{ width: brushSize, height: brushSize }}
+            />
           )}
-          {maskEnabled && source && (
+        </div>
+      </div>
+      {source && (
+        <div className="zoom">
+          <span className="resolution" title="画像解像度">
+            {size[0]} × {size[1]}
+          </span>
+          {maskEnabled && !hand && (
             <div className="brush-controls">
-              <span>ブラシ</span>
+              <span>{tool === "erase" ? "消しゴム" : "ブラシ"}</span>
               <input
                 aria-label="ブラシの太さ"
                 type="range"
@@ -484,27 +621,83 @@ export default forwardRef(function Canvas(
               />
             </div>
           )}
-
           <button
             title="縮小"
-            onClick={() => setZoom((z) => clampZoom(z - 0.25))}
+            disabled={scale <= Math.min(0.25, fit)}
+            onClick={() => zoomTo(scale / 1.25)}
           >
             <Minus size={16} />
           </button>
-          <span>{Math.round(fit * zoom * 100)}%</span>
+          <button
+            className="scale"
+            title="等倍で表示 (100%)"
+            onClick={() => zoomTo(1)}
+          >
+            {scale < 0.1
+              ? +(scale * 100).toPrecision(2)
+              : Math.round(scale * 100)}
+            %
+          </button>
           <button
             title="拡大"
-            onClick={() => setZoom((z) => clampZoom(z + 0.25))}
+            disabled={scale >= 4}
+            onClick={() => zoomTo(scale * 1.25)}
           >
             <Plus size={16} />
           </button>
-          <i />
-          <button onClick={() => setZoom(1)}>
+          <button title="フィット (F)" onClick={() => setZoom(null)}>
             <Maximize size={14} />
             フィット
           </button>
         </div>
-      </section>
-    </>
+      )}
+      {result && (
+        <div className="stage-actions">
+          <button onClick={onDismissResult} title="結果を閉じる">
+            <X size={16} />
+            閉じる
+          </button>
+          <a href={result.url} download={result.image.filename}>
+            <Download size={16} />
+            {result.svg ? "SVGを保存" : "画像を保存"}
+          </a>
+          <button className="primary" onClick={onAdopt}>
+            <Pencil size={15} />
+            編集に使う
+          </button>
+        </div>
+      )}
+    </section>
   );
 });
+
+function EmptyStage({ frameSize, onOpen }) {
+  const [w, h] = frameSize ?? [];
+  const valid = w > 0 && h > 0;
+  return (
+    <div className="empty-stage">
+      <div
+        className="frame"
+        aria-hidden="true"
+        style={{ "--ratio": valid ? w / h : 1 }}
+      >
+        <i />
+        <i />
+        <i />
+        <i />
+      </div>
+      {valid && (
+        <span className="frame-size">
+          {w} × {h} px
+        </span>
+      )}
+      <button className="dropzone" onClick={onOpen} aria-label="画像を開く">
+        <ImagePlus size={34} strokeWidth={1.5} />
+        <strong>画像を開く</strong>
+        <span>
+          ドロップ または <kbd>Ctrl</kbd> + <kbd>V</kbd>
+        </span>
+      </button>
+    </div>
+  );
+}
