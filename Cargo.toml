@@ -6,13 +6,10 @@ license = "MIT"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
-tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "net", "time", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 serde_json = "1"
 futures-util = "0.3"
-tokio-tungstenite = "0.28"
+tokio-tungstenite = "0.29"
 tower-http = { version = "0.6", features = ["fs"] }
 url = "2"
-
-[dev-dependencies]
-tower = { version = "0.5", features = ["util"] }

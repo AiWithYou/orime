@@ -18,7 +18,7 @@ const flush = async () => {
 
 async function createAppHarness({
   api = async () => ({}),
-  submit, socket,
+  submit, socket, inputExists = async () => true, control,
   fetch = async () =>
     new Response(new Blob(["<svg/>"], { type: "application/octet-stream" })),
 } = {}) {
@@ -75,6 +75,7 @@ async function createAppHarness({
     './ImageTools.jsx': () => null,
     './ResultPreview.jsx': () => null,
     './ShutdownButton.jsx': () => null,
+    './PerformanceSettings.jsx': () => null,
     './style.css': {},
     './api.mjs': {
       ...(await import('../frontend/api.mjs')),
@@ -82,11 +83,13 @@ async function createAppHarness({
       async post(path, data) {
         posts.push([path, clone(data)]);
         if (path === '/prompt' && submit) return submit(data);
+        if (control && path.startsWith('/canvas-api/')) return control(path, data);
         if (path === '/canvas-api/drafts') return { ...clone(data), id: 'fixture-draft', created: 1 };
         throw Error(`Unexpected real-operation path in App state harness: ${path}`);
       },
       download(name, data) { downloads.push({ name, data: clone(data) }); },
       imageURL: (image) => `/view?filename=${encodeURIComponent(image.filename)}&type=${image.type || 'output'}`,
+      inputExists,
       async upload(blob, name) { uploads.push({ blob, name }); return name; },
       createBridge: () => { throw Error('Do not run the live bridge effect in this harness'); },
     },
@@ -97,22 +100,29 @@ async function createAppHarness({
       modules[name] = await import(new URL(`frontend/${name.slice(2)}`, root));
     }
   }
+  const objectURLs = new Set();
   const context = {
     require(name) {
       assert.ok(name in modules, `Unexpected dependency: ${name}`);
       return modules[name];
     },
-    console, URL, WebSocket: socket, window: {location: {href:"http://localhost:8199"}},
-    fetch,
-    FileReader: class {
-      readAsDataURL(blob) { this.result = "data:" + blob.type; this.onload(); }
+    console, WebSocket: socket, window: {location: {href:"http://localhost:8199"}},
+    URL: class extends URL {
+      static createObjectURL(blob) {
+        const url = "blob:" + blob.type;
+        objectURLs.add(url);
+        return url;
+      }
+      static revokeObjectURL(url) { objectURLs.delete(url); }
     },
+    fetch,
     Image: class {
       width = 640;
       height = 480;
       set src(value) {
-        if (value === "data:image/broken") return this.onerror();
-        if (value === "data:image/oversized") this.width = 50000;
+        this.currentSrc = value;
+        if (value === "blob:image/broken") return this.onerror();
+        if (value === "blob:image/oversized") this.width = 50000;
         this.onload();
       }
     },
@@ -120,6 +130,7 @@ async function createAppHarness({
     module: { exports: {} }, exports: {}, Set, structuredClone,
     crypto: globalThis.crypto,
     setInterval: fn => { timers.push(fn); return fn; }, clearInterval() {},
+    setTimeout: fn => { timers.push(fn); return fn; }, clearTimeout() {},
     __loadModule: async (name) => {
       assert.equal(name, '/canvas-api/recipes.mjs');
       return recipeModule;
@@ -137,13 +148,15 @@ async function createAppHarness({
   app.setters.setCaps(recipeModule.recipeCapabilities.sdxl);
   const fixture = recipeModule.buildRecipe('sdxl', { prompt: 'fixture', checkpoint: 'fixture.safetensors' });
   app.setters.setInfo(Object.fromEntries(Object.values(fixture).map((n) => [n.class_type, { input: {} }])));
+  const imageKey = {}, maskKey = {};
   app.refs.canvas.current = {
+    inputKey: (mask) => mask ? maskKey : imageKey,
     hasMask: () => false,
     imageBlob: async (mask = false) => ({ fixture: mask ? 'mask' : 'image' }),
     size: [1024, 1024],
   };
   render();
-  return { render, effects, downloads, posts, uploads, timers };
+  return { render, effects, downloads, posts, uploads, timers, objectURLs };
 }
 
 function createFixtureBridge(initialPrompt = recipeModule.buildRecipe('sdxl', { prompt: 'COMFY OLD' })) {
@@ -194,6 +207,43 @@ function attachBuiltRecipe(harness, bridge) {
   return harness.render();
 }
 
+test('an unchanged submission still rejects a switch to another graph', async () => {
+  const h = await createAppHarness();
+  const bridge = createFixtureBridge();
+  const app = attachBuiltRecipe(h, bridge);
+  const before = app.refs.workflow.current;
+  await bridge.call('load-api', {
+    prompt: recipeModule.buildRecipe('sdxl', { prompt: 'other' }),
+  });
+  await assert.rejects(app.sync(), /別のワークフロー/);
+  assert.equal(app.refs.workflow.current, before);
+  assert.equal(h.posts.length, 0);
+});
+
+test('a settings-only draft can be imported offline without starting the engine', async () => {
+  const h = await createAppHarness();
+  const app = h.render();
+  app.setters.setReady(false);
+  app.setters.setDialog(true);
+  const picker = elements(h.render().tree).find(
+    (n) => n.props?.accept === '.json',
+  );
+  const draft = {
+    aikimiDraft: true,
+    family: 'sdxl',
+    settings: { prompt: 'offline' },
+  };
+  await picker.props.onChange({
+    target: { files: [{ text: async () => JSON.stringify(draft) }] },
+  });
+  await flush();
+  assert.equal(h.render().values.settings.prompt, 'offline');
+  assert.deepEqual(
+    h.posts.map(([path]) => path),
+    ['/canvas-api/drafts'],
+  );
+});
+
 test('last pinned input wins without dropping unrelated pending form changes', async () => {
   const h = await createAppHarness();
   const bridge = createFixtureBridge();
@@ -232,6 +282,47 @@ test('disk history appears offline and preserves jobs submitted during recovery'
   app = h.render();
   assert.deepEqual(Array.from(app.values.jobs, (job) => job.id), ['new', 'old']);
   cleanup();
+});
+
+test('opening a saved result fetches just its graph and a missing draft preserves current work', async () => {
+  const selected = createFixtureBridge(
+    recipeModule.buildRecipe('sdxl', { prompt: 'recovered' }),
+  ).snapshot();
+  const calls = [];
+  const h = await createAppHarness({
+    api: async (path) => {
+      calls.push(path);
+      if (path === '/canvas-api/jobs/selected')
+        return { workflow: selected.workflow };
+      if (path === '/canvas-api/drafts')
+        return [{ id: 'gone', created: 2, family: 'moss' }];
+      throw Error('missing record');
+    },
+  });
+  const bridge = createFixtureBridge();
+  const app = attachBuiltRecipe(h, bridge);
+  app.setters.setJobs([{ id: 'selected', status: '完了', hasGraph: true }]);
+  app.setters.setConnected(true);
+  h.render();
+  h.effects.find((f) => f.toString().includes('setCatalogReady(Object.keys'))();
+  const all = () => elements(h.render().tree);
+  assert.equal(calls.length, 0);
+  await all()
+    .find((n) => n.props?.className === 'reopen')
+    .props.onClick();
+  assert.deepEqual(calls, ['/canvas-api/jobs/selected']);
+  assert.deepEqual(bridge.snapshot().prompt, selected.prompt);
+  app.setters.setDialog(true);
+  h.render();
+  h.effects.find((f) => f.toString().includes('"/canvas-api/drafts"'))();
+  await flush();
+  const previous = h.render().refs.workflow.current;
+  await all()
+    .find((n) => n.props?.className === 'draft-row')
+    .props.onClick();
+  assert.equal(calls.at(-1), '/canvas-api/drafts/gone');
+  assert.equal(h.render().refs.workflow.current, previous);
+  assert.match(h.render().values.error, /missing record/);
 });
 
 test('changing workflow in the node editor clears canvas input before generation', async () => {
@@ -452,7 +543,8 @@ test('invalid image tool schema does not replace the current graph or archive it
 test("SVG result adoption restores image MIME", async () => {
   const h = await createAppHarness();
   await h.render().adopt({filename: "out.svg"});
-  assert.equal(h.render().values.source, "data:image/svg+xml");
+  assert.equal(h.render().values.source.currentSrc, "blob:image/svg+xml");
+  assert.equal(h.objectURLs.size, 0);
 });
 
 for (const [loader, converter] of [["CLIPLoader", "UnlimitedSVG_ImageToSVG"], ["UnlimitedSVGLoader", "UnlimitedSVGImageToSVG"]]) {
@@ -612,6 +704,7 @@ test("local image import validates before replacing work and archives text-only 
     assert.match(values.error, type.endsWith("broken") ? /読み込めません/ : /21MP/);
     assert.equal(values.source, "keep.png");
     assert.equal(values.maskSource, "mask.png");
+    assert.equal(h.objectURLs.size, 0);
     assert.equal(refs.workflow.current, original);
     assert.equal(h.posts.length, 0);
   }
@@ -620,7 +713,8 @@ test("local image import validates before replacing work and archives text-only 
   await open("image/png");
   const { values, refs } = h.render();
   assert.equal(values.error, "");
-  assert.equal(values.source, "data:image/png");
+  assert.equal(values.source.currentSrc, "blob:image/png");
+  assert.equal(h.objectURLs.size, 0);
   assert.equal(h.posts.length, 1);
   assert.equal(refs.workflow.current, null);
   assert.equal(refs.dirty.current, true);
@@ -663,8 +757,59 @@ test("only the current text generation appears on the stage and never becomes an
   assert.equal(canvas().maskSource, "mask.png");
 });
 
+test("offline history skips image transfers and opens a requested preview without loading nodes", async (t) => {
+  const h = await createAppHarness({
+    api: async (path) =>
+      path === "/canvas-api/performance"
+        ? {
+            managed: true,
+            deferred: true,
+            preferences: { preloadNodes: false, autoRefresh: false },
+          }
+        : { connected: false },
+    control: async () => ({ ok: true }),
+  });
+  t.after(
+    h.effects.find((f) => f.toString().includes("/canvas-api/performance"))(),
+  );
+  await flush();
+  const app = h.render();
+  app.setters.setReady(false);
+  app.setters.setJobs([
+    { id: "saved", status: "完了", images: [{ filename: "saved.png" }] },
+  ]);
+  const all = () => elements(h.render().tree);
+  const image = () =>
+    all().find((n) => n.type === "img" && n.props.src?.includes("saved.png"));
+  assert.equal(image(), undefined);
+  all()
+    .find((n) => n.props?.title === "生成結果を拡大")
+    .props.onClick();
+  h.render();
+  t.after(
+    h.effects.find((f) => f.toString().includes("/canvas-api/comfy/start"))(),
+  );
+  await flush();
+  assert.equal(
+    h.posts.filter(([p]) => p === "/canvas-api/comfy/start").length,
+    1,
+  );
+  app.setters.setConnected(true);
+  assert.ok(image());
+  h.effects.find((f) => f.toString().includes("runWaiting"))();
+  assert.equal(
+    all().find((n) => n.props?.onConvertToSvg).props.image.filename,
+    "saved.png",
+  );
+  assert.equal(
+    all().some((n) => n.type === "iframe"),
+    false,
+  );
+});
+
 test("preview navigation follows image order and keeps its selection when jobs arrive", async () => {
   const h = await createAppHarness();
+  h.render().setters.setConnected(true);
   const job = (id, ...names) => ({ id, status: "完了", images: names.map((filename) => ({ filename })) });
   const jobs = [job("one", "a.png", "b.svg"), job("empty"), job("two", "c.png")];
   h.render().setters.setJobs(jobs);
@@ -785,6 +930,369 @@ test("WebSocket and submission share the client id and disconnected progress fal
   assert.equal(h.render().values.jobs[0].status, "完了");
   finishPolling();
   dispose();
+});
+
+test("live history releases saved graphs and preserves unsaved ones", async () => {
+  for (const saved of [true, false]) {
+    const h = await createAppHarness({
+      submit: async () => ({ prompt_id: "submitted", orime_saved: saved }),
+    });
+    const app = attachBuiltRecipe(h, createFixtureBridge());
+    await app.generate();
+    const [job] = h.render().values.jobs;
+    assert.equal(job.id, "submitted");
+    if (saved) {
+      assert.equal(job.hasGraph, true);
+      assert.equal(job.workflow, undefined);
+      assert.equal(job.api, undefined);
+    } else {
+      assert.ok(job.workflow.nodes.length);
+      assert.ok(Object.keys(job.api).length);
+    }
+  }
+});
+
+test("only the matching completion wakes polling and history decides the result", async () => {
+  let socket;
+  const paths = [];
+  const h = await createAppHarness({
+    socket: class {
+      constructor() {
+        socket = this;
+      }
+      close() {}
+    },
+    submit: async () => ({ prompt_id: "local" }),
+    api: async (path) => {
+      paths.push(path);
+      return {
+        local: {
+          status: { status_str: "error", completed: false },
+          outputs: {},
+        },
+      };
+    },
+  });
+  attachBuiltRecipe(h, createFixtureBridge()).setters.setConnected(true);
+  h.render();
+  const disconnect = h.effects.find((f) =>
+    f.toString().includes("new WebSocket"),
+  )();
+  await h.render().generate();
+  h.render();
+  const cleanup = h.effects.find((f) => f.toString().includes('"/queue"'))();
+  const send = (prompt_id) =>
+    socket.onmessage({
+      data: JSON.stringify({
+        type: "executing",
+        data: { node: null, prompt_id },
+      }),
+    });
+  send("other");
+  await flush();
+  assert.deepEqual(paths, []);
+  send("local");
+  await flush();
+  assert.deepEqual(paths, ["/history/local"]);
+  assert.equal(h.render().values.jobs[0].status, "失敗");
+  assert.equal(h.render().values.busy, false);
+  cleanup();
+  disconnect();
+});
+
+test("delayed node startup keeps the frame absent until needed and resumes the first generation once", async (t) => {
+  const h = await createAppHarness({
+    api: async (path) => {
+      if (path === "/canvas-api/performance")
+        return {
+          managed: true,
+          deferred: true,
+          preferences: {
+            preloadNodes: false,
+            autoRefresh: false,
+            maskHistoryMiB: 64,
+          },
+        };
+      if (path === "/canvas-api/status") return { connected: false };
+      throw Error("unexpected " + path);
+    },
+    control: async () => ({ ok: true }),
+    submit: async () => ({ prompt_id: "first" }),
+  });
+  const app = attachBuiltRecipe(h, createFixtureBridge());
+  app.setters.setReady(false);
+  h.render();
+  const loadRuntime = h.effects.find((fn) =>
+    fn.toString().includes("/canvas-api/performance"),
+  );
+  assert.ok(loadRuntime);
+  t.after(loadRuntime());
+  await flush();
+  const frame = () =>
+    elements(h.render().tree).find((n) => n.type === "iframe");
+  const button = () =>
+    elements(h.render().tree).find(
+      (n) => n.props?.className === "primary generate",
+    );
+  assert.equal(frame(), undefined);
+  assert.equal(button().props.disabled, false);
+  button().props.onClick();
+  h.render();
+  const start = h.effects.find((fn) =>
+    fn.toString().includes("/canvas-api/comfy/start"),
+  );
+  t.after(start());
+  await flush();
+  assert.equal(
+    h.posts.filter(([p]) => p === "/canvas-api/comfy/start").length,
+    1,
+  );
+  app.setters.setConnected(true);
+  assert.ok(frame());
+  h.effects.find((fn) =>
+    fn.toString().includes("setCatalogReady(Object.keys"),
+  )();
+  assert.equal(h.posts.filter(([p]) => p === "/prompt").length, 0);
+  app.setters.setReady(true);
+  h.render();
+  h.effects.find((fn) => fn.toString().includes("runWaiting"))();
+  await flush();
+  assert.equal(h.posts.filter(([p]) => p === "/prompt").length, 1);
+  assert.equal(h.render().values.activeJob, "first");
+});
+
+test("cancelling while the node editor starts prevents a late submission", async () => {
+  const h = await createAppHarness();
+  const app = attachBuiltRecipe(h, createFixtureBridge());
+  app.setters.setConnected(true);
+  app.setters.setReady(false);
+  const nodes = () => elements(h.render().tree);
+  nodes()
+    .find((n) => n.props?.className === "primary generate")
+    .props.onClick();
+  const waiting = nodes();
+  const dialog = waiting.find((n) => n.props?.["aria-label"] === "起動待ち");
+  assert.equal(dialog.props["aria-modal"], true);
+  assert.equal(waiting.find((n) => n.type === "header").props.inert, true);
+  assert.equal(
+    waiting.find((n) => n.props?.className?.startsWith("workspace")).props
+      .inert,
+    true,
+  );
+  waiting
+    .find((n) => n.type === "button" && n.children.includes("待機をやめる"))
+    .props.onClick();
+  app.setters.setReady(true);
+  h.effects.find((fn) =>
+    fn.toString().includes("setCatalogReady(Object.keys"),
+  )();
+  assert.equal(nodes().find((n) => n.type === "header").props.inert, false);
+  h.effects.find((fn) => fn.toString().includes("runWaiting"))();
+  await flush();
+  assert.equal(h.posts.filter(([path]) => path === "/prompt").length, 0);
+});
+
+test("fast sampling is opt-in per recipe, survives a draft and never changes an existing graph", async () => {
+  const h = await createAppHarness();
+  const app = h.render();
+  app.refs.bridge.current = createFixtureBridge();
+  await app.selectFamily("moss");
+  app.setters.setDialog(true);
+  const cache = () =>
+    elements(h.render().tree).find((n) => n.props?.name === "easyCache");
+  const info = Object.fromEntries(
+    Object.values(recipeModule.buildRecipe("moss", {})).map((n) => [
+      n.class_type,
+      {},
+    ]),
+  );
+  app.setters.setConnected(true);
+  app.setters.setInfo(info);
+  assert.equal(cache().props.checked, false);
+  assert.equal(cache().props.disabled, true);
+  app.setters.setInfo({ ...info, EasyCache: {} });
+  assert.equal(cache().props.disabled, false);
+  cache().props.onChange({ target: { checked: true } });
+  const draft = await h.render().archive();
+  assert.equal(draft.extras.easyCache, true);
+  await h.render().restoreDraft(draft);
+  app.setters.setDialog(true);
+  assert.equal(cache().props.checked, true);
+  app.setters.setInfo(info);
+  await assert.rejects(h.render().sync(), /EasyCache/);
+  assert.equal(app.refs.bridge.current.calls.length, 0);
+  app.setters.setInfo({ ...info, EasyCache: {} });
+  const compiled = await h.render().sync();
+  assert.equal(
+    Object.values(compiled.prompt).filter((n) => n.class_type === "EasyCache")
+      .length,
+    1,
+  );
+  assert.equal(cache().props.disabled, true);
+  assert.deepEqual((await h.render().sync()).prompt, compiled.prompt);
+  await h.render().switchMode("nodes");
+  const edited = structuredClone(compiled.workflow);
+  const sampler = edited.nodes.find((n) => n.type === "KSampler");
+  const bypassed = edited.nodes.find((n) => n.type === "EasyCache");
+  sampler.fixtureInputs.model = bypassed.fixtureInputs.model;
+  await app.refs.bridge.current.call("load-workflow", { workflow: edited });
+  await h.render().switchMode("canvas");
+  assert.equal(cache().props.checked, false);
+  assert.equal(cache().props.disabled, true);
+  await h.render().newRecipe();
+  assert.equal(cache().props.disabled, false);
+  cache().props.onChange({ target: { checked: false } });
+  assert.equal(
+    Object.values((await h.render().sync()).prompt).some(
+      (n) => n.class_type === "EasyCache",
+    ),
+    false,
+  );
+});
+
+test("pending preferences show immediately but only saved limits trim undo history", async (t) => {
+  let reject;
+  const h = await createAppHarness({
+    api: async (path) =>
+      path === "/canvas-api/performance"
+        ? {
+            managed: true,
+            preferences: { preloadNodes: true, maskHistoryMiB: 64 },
+          }
+        : { connected: false },
+    control: async () =>
+      new Promise((_, fail) => {
+        reject = fail;
+      }),
+  });
+  t.after(
+    h.effects.find((f) => f.toString().includes("/canvas-api/performance"))(),
+  );
+  await flush();
+  h.render().setters.setDialog(true);
+  const panel = () =>
+    elements(h.render().tree).find((n) => n.props?.runtime).props;
+  const canvas = () =>
+    elements(h.render().tree).find((n) => n.props?.onDimensions).props;
+  const saving = panel().onChange("maskHistoryMiB", 16);
+  assert.equal(panel().pending.maskHistoryMiB, 16);
+  assert.equal(canvas().maskHistoryMiB, 64);
+  reject(Error("disk unavailable"));
+  await saving;
+  assert.equal(panel().pending, null);
+  assert.equal(canvas().maskHistoryMiB, 64);
+  assert.match(h.render().values.error, /disk unavailable/);
+});
+
+test("automatic release runs once after the local job succeeds, never on a borrowed server", async () => {
+  for (const [managed, unloadModels, expected] of [
+    [false, true, 0],
+    [true, false, 0],
+    [true, true, 1],
+  ]) {
+    const h = await createAppHarness({
+      api: async (path) => {
+        if (path === "/canvas-api/performance")
+          return {
+            managed,
+            preferences: {
+              unloadModels,
+              preloadNodes: true,
+              autoRefresh: false,
+            },
+          };
+        if (path === "/canvas-api/status") return { connected: true };
+        if (path === "/object_info")
+          return Object.fromEntries(
+            Object.values(recipeModule.buildRecipe("sdxl", {})).map((n) => [
+              n.class_type,
+              {},
+            ]),
+          );
+        if (path === "/history/local")
+          return { local: { status: { completed: true }, outputs: {} } };
+        throw Error("unexpected " + path);
+      },
+      control: async () => ({ ok: true }),
+      submit: async () => ({ prompt_id: "local" }),
+    });
+    attachBuiltRecipe(h, createFixtureBridge());
+    const dispose = h.effects.find((fn) =>
+      fn.toString().includes("/canvas-api/performance"),
+    )();
+    await flush();
+    h.render().setters.setConnected(true);
+    await h.render().generate();
+    h.render();
+    const cleanup = h.effects.find((f) => f.toString().includes('"/queue"'))();
+    await h.timers.at(-1)();
+    await flush();
+    assert.equal(h.render().values.jobs[0].status, "完了");
+    assert.equal(
+      h.posts.filter(([p]) => p === "/canvas-api/comfy/release").length,
+      expected,
+    );
+    cleanup();
+    dispose();
+  }
+});
+
+test("reusing an edit keeps input names stable, updates only changed pixels and repairs a missing upload", async () => {
+  const missing = new Set();
+  const h = await createAppHarness({
+    inputExists: async (filename) => !missing.has(filename),
+  });
+  const prompt = recipeModule.buildRecipe("sdxl", {
+    image: "old.png",
+    mask: "old-mask.png",
+  });
+  const bridge = createFixtureBridge(prompt);
+  const app = attachBuiltRecipe(h, bridge);
+  app.refs.imageBindings.current = recipeImageBindings(
+    prompt,
+    "old.png",
+    "old-mask.png",
+  );
+  app.refs.canvas.current.hasMask = () => true;
+  const image = {},
+    revisions = { mask: {} };
+  app.refs.canvas.current.inputKey = (masked) =>
+    masked ? revisions.mask : image;
+  app.setters.setSource("source");
+  const first = await h.render().sync();
+  const names = Object.values(first.prompt)
+    .filter((n) => n.class_type === "LoadImage")
+    .map((n) => n.inputs.image);
+  assert.equal(h.uploads.length, 2);
+  const count = bridge.calls.length;
+  h.render().update("seed", 999);
+  const next = await h.render().sync();
+  assert.equal(h.uploads.length, 2);
+  assert.deepEqual(
+    Object.values(next.prompt)
+      .filter((n) => n.class_type === "LoadImage")
+      .map((n) => n.inputs.image),
+    names,
+  );
+  assert.equal(
+    bridge.calls.slice(count).filter((c) => c.action === "patch").length,
+    1,
+  );
+  assert.equal(bridge.calls.at(-1).payload.values.image, undefined);
+  assert.equal(
+    Object.values(next.prompt).find((n) => n.class_type === "KSampler").inputs
+      .seed,
+    999,
+  );
+  revisions.mask = {};
+  await h.render().sync();
+  assert.equal(h.uploads.length, 3);
+  assert.equal(h.uploads[2].blob.fixture, "mask");
+  missing.add(h.uploads[0].name);
+  await h.render().save();
+  assert.equal(h.uploads.length, 4);
+  assert.equal(h.uploads[3].blob.fixture, "image");
+  assert.notEqual(h.uploads[3].name, h.uploads[0].name);
 });
 
 test("manual dimensions keep their bounds when a compiled Ideogram recipe is reused", async () => {

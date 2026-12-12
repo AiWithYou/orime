@@ -1,18 +1,18 @@
 use orime::{extension_list, local_request, valid_upstream};
 #[test]
-fn shutdown_requires_an_explicit_matching_local_origin() {
-    use orime::valid_shutdown_origin;
-    assert!(valid_shutdown_origin(
+fn runtime_control_requires_an_explicit_matching_local_origin() {
+    use orime::valid_control_origin;
+    assert!(valid_control_origin(
         "127.0.0.1:8199",
         Some("http://127.0.0.1:8199")
     ));
-    assert!(!valid_shutdown_origin("127.0.0.1:8199", None));
-    assert!(!valid_shutdown_origin("127.0.0.1:8199", Some("null")));
-    assert!(!valid_shutdown_origin(
+    assert!(!valid_control_origin("127.0.0.1:8199", None));
+    assert!(!valid_control_origin("127.0.0.1:8199", Some("null")));
+    assert!(!valid_control_origin(
         "127.0.0.1:8199",
         Some("http://127.0.0.1:8188")
     ));
-    assert!(!valid_shutdown_origin(
+    assert!(!valid_control_origin(
         "example.com",
         Some("http://example.com")
     ));

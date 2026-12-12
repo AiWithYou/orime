@@ -44,7 +44,13 @@ app.registerExtension({
               );
             if (
               payload.bindings.some(
-                (b) => b.type === "LoadImage" && b.key in payload.values,
+                (b) =>
+                  b.type === "LoadImage" &&
+                  b.key in payload.values &&
+                  app.graph
+                    .getNodeById(b.nodeId)
+                    ?.widgets?.find((w) => w.name === b.input)?.value !==
+                    payload.values[b.key],
               )
             )
               await app.reloadNodeDefs?.();

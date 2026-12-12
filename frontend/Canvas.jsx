@@ -25,12 +25,9 @@ import {
   EyeOff,
 } from "lucide-react";
 import { maskAlpha } from "./graph.mjs";
-import {
-  clampZoom,
-  fitScale,
-  zoomOffset,
-  MaskHistory,
-} from "./editor-controls.mjs";
+import { drawMaskInput } from "./canvas-inputs.mjs";
+import { MaskHistory } from "./mask-history.mjs";
+import { clampZoom, fitScale, zoomOffset } from "./editor-controls.mjs";
 
 export default forwardRef(function Canvas(
   {
@@ -42,6 +39,7 @@ export default forwardRef(function Canvas(
     onAdopt,
     pasteActive,
     maskEnabled = true,
+    maskHistoryMiB = 64,
     maskSource,
     onDimensions,
     onSource,
@@ -62,6 +60,8 @@ export default forwardRef(function Canvas(
     box = useRef(),
     file = useRef(),
     history = useRef(),
+    sourceKey = useRef(),
+    maskKey = useRef(),
     drawing = useRef(null),
     pan = useRef(null),
     scrollTarget = useRef(null),
@@ -89,7 +89,8 @@ export default forwardRef(function Canvas(
     setCanRedo(history.current.canRedo);
   }
   function resetMask() {
-    history.current = new MaskHistory();
+    maskKey.current = {};
+    history.current = new MaskHistory(maskHistoryMiB * 1024 ** 2);
     updateHistory();
     drawing.current = null;
     setPainted(false);
@@ -97,15 +98,24 @@ export default forwardRef(function Canvas(
   }
   useEffect(() => {
     loaded.current = false;
+    sourceKey.current = {};
     resetMask();
     setZoom(null);
     pan.current = null;
     setPanning(false);
     hideCursor();
-    if (!source) return;
+    if (!source) {
+      for (const c of [base.current, mask.current]) {
+        c.width = 0;
+        c.height = 0;
+      }
+      return;
+    }
     let active = true;
-    const image = new Image();
-    image.onload = () => {
+    // New files are already decoded. A saved draft points to a ComfyUI URL.
+    const restored = typeof source === "string";
+    const image = restored ? new Image() : source;
+    function draw() {
       if (!active) return;
       if (image.width < 1 || image.height < 1) {
         onSource(null);
@@ -131,17 +141,15 @@ export default forwardRef(function Canvas(
           const context = maskContext();
           context.drawImage(saved, 0, 0, image.width, image.height);
           const pixels = context.getImageData(0, 0, image.width, image.height);
-          let any = false;
           for (let i = 0; i < pixels.data.length; i += 4) {
-            const alpha = 255 - pixels.data[i + 3];
+            const alpha = maskAlpha(pixels.data[i + 3]);
             pixels.data[i] = 168;
             pixels.data[i + 1] = 230;
             pixels.data[i + 2] = 207;
             pixels.data[i + 3] = alpha;
-            if (alpha) any = true;
           }
           context.putImageData(pixels, 0, 0);
-          setPainted(any);
+          setPainted(history.current.load(pixels));
           loaded.current = true;
         };
         saved.onerror = () => {
@@ -154,22 +162,29 @@ export default forwardRef(function Canvas(
         };
         saved.src = maskSource;
       } else loaded.current = true;
-    };
-    image.onerror = () => {
-      if (active) {
-        onSource(null);
-        onError(
-          Error(
-            "画像を読み込めませんでした。PNG・JPEGなどの画像を選んでください。",
-          ),
-        );
-      }
-    };
-    image.src = source;
+    }
+    if (restored) {
+      image.onload = draw;
+      image.onerror = () => {
+        if (active) {
+          onSource(null);
+          onError(
+            Error(
+              "保存した画像が見つかりません。ComfyUIの入力フォルダーを確認してください。",
+            ),
+          );
+        }
+      };
+      image.src = source;
+    } else draw();
     return () => {
       active = false;
     };
   }, [source, maskSource]);
+  useEffect(() => {
+    history.current.setLimit(maskHistoryMiB * 1024 ** 2);
+    updateHistory();
+  }, [maskHistoryMiB]);
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => {
       const { width, height } = entry.contentRect;
@@ -294,6 +309,7 @@ export default forwardRef(function Canvas(
     if (drawing.current?.id !== e.pointerId) return;
     const p = point(e),
       c = maskContext();
+    history.current.capture(c, last.current, p, brush / 2);
     c.globalCompositeOperation = drawing.current.erase
       ? "destination-out"
       : "source-over";
@@ -307,13 +323,6 @@ export default forwardRef(function Canvas(
     c.stroke();
     last.current = p;
   }
-  function snapshot() {
-    return maskContext().getImageData(0, 0, ...size);
-  }
-  function rememberMask() {
-    history.current.push(snapshot());
-    updateHistory();
-  }
   function start(e) {
     if (
       hand ||
@@ -326,10 +335,12 @@ export default forwardRef(function Canvas(
     if (tool === "erase" && !painted) return;
     setCompare(false);
     mask.current.setPointerCapture(e.pointerId);
-    rememberMask();
+    history.current.begin();
+    maskKey.current = {};
     drawing.current = { id: e.pointerId, erase: tool === "erase" };
     last.current = point(e);
     const c = maskContext();
+    history.current.capture(c, last.current, last.current, brush / 2);
     c.globalCompositeOperation =
       tool === "erase" ? "destination-out" : "source-over";
     c.fillStyle = "#a8e6cf";
@@ -345,28 +356,22 @@ export default forwardRef(function Canvas(
       !(direction === "undo" ? canUndo : canRedo)
     )
       return;
-    const frame = history.current[direction](snapshot());
-    if (!frame) return;
-    maskContext().putImageData(frame, 0, 0);
+    setPainted(history.current[direction](maskContext()));
+    maskKey.current = {};
     updateHistory();
     setCompare(false);
-    refreshPainted(frame);
   }
   function finishStroke(e) {
     if (drawing.current?.id !== e.pointerId) return;
-    if (drawing.current.erase) refreshPainted(snapshot());
+    setPainted(history.current.commit(maskContext(), drawing.current.erase));
+    updateHistory();
     drawing.current = null;
-  }
-  function refreshPainted({ data }) {
-    for (let i = 3; i < data.length; i += 4) {
-      if (data[i]) return setPainted(true);
-    }
-    setPainted(false);
   }
   function clearMaskWithUndo() {
     if (!painted || drawing.current) return;
-    rememberMask();
-    maskContext().clearRect(0, 0, ...size);
+    history.current.clear(maskContext());
+    maskKey.current = {};
+    updateHistory();
     setCompare(false);
     setPainted(false);
   }
@@ -386,25 +391,31 @@ export default forwardRef(function Canvas(
     redo: () => restoreMask("redo"),
     fit: () => setZoom(null),
     hasMask: () => painted,
+    inputKey(withMask) {
+      if (!loaded.current || drawing.current)
+        throw Error("画像の読み込みと描画が終わってから実行してください。");
+      return withMask ? maskKey.current : sourceKey.current;
+    },
     async imageBlob(withMask = false, fullMask = false) {
       if (!source) return null;
       if (!loaded.current)
         throw Error(
           "編集画像を読み込み中です。読み込み完了後に操作してください。",
         );
-      const out = document.createElement("canvas");
-      out.width = size[0];
-      out.height = size[1];
-      const ctx = out.getContext("2d");
-      ctx.drawImage(base.current, 0, 0);
+      let out = base.current;
       if (withMask) {
-        const pixels = ctx.getImageData(0, 0, ...size),
-          m = snapshot();
-        for (let i = 3; i < pixels.data.length; i += 4)
-          pixels.data[i] = fullMask ? 0 : maskAlpha(m.data[i]);
-        ctx.putImageData(pixels, 0, 0);
+        out = document.createElement("canvas");
+        out.width = size[0];
+        out.height = size[1];
+        if (!fullMask) drawMaskInput(out.getContext("2d"), mask.current);
       }
-      return new Promise((resolve) => out.toBlob(resolve, "image/png"));
+      return new Promise((resolve, reject) =>
+        out.toBlob(
+          (blob) =>
+            blob ? resolve(blob) : reject(Error("PNGに変換できませんでした。")),
+          "image/png",
+        ),
+      );
     },
     clearMask() {
       maskContext().clearRect(0, 0, ...size);

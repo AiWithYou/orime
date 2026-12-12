@@ -26,11 +26,14 @@ export function download(name, data, type = "application/json") {
           { type },
         ),
   );
+  downloadURL(name, url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+export function downloadURL(name, url) {
   const a = document.createElement("a");
   a.href = url;
   a.download = name;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 export const imageURL = (image) =>
   "/view?" +
@@ -45,6 +48,13 @@ export async function upload(blob, name) {
   form.append("overwrite", "false");
   const result = await api("/upload/image", { method: "POST", body: form });
   return (result.subfolder ? result.subfolder + "/" : "") + result.name;
+}
+export async function inputExists(filename) {
+  const response = await fetch(imageURL({ filename, type: "input" }), {
+    method: "HEAD",
+    cache: "no-store",
+  });
+  return response.ok;
 }
 export function createBridge(frame, onReady) {
   const pending = new Map();

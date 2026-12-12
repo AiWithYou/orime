@@ -57,3 +57,34 @@ export function recipeImageBindings(prompt, image, mask) {
         bindings.push({ key, nodeId: id, type: "ImageScale", input });
   return bindings;
 }
+// ComfyUI reads 1 - alpha. A flat background keeps mask PNGs small without
+// copying the source image or reading full-resolution pixels into JS.
+export function drawMaskInput(ctx, mask) {
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, mask.width, mask.height);
+  ctx.globalCompositeOperation = "destination-out";
+  ctx.drawImage(mask, 0, 0);
+}
+
+// Keep filenames, not blobs. Replacing a canvas revision also drops the
+// cache key. A deleted input or a failed upload must never poison a retry.
+export function createInputCache(upload, exists) {
+  const names = new WeakMap(),
+    sending = new WeakMap();
+  return async function inputFile(key, encode, name) {
+    if (sending.has(key)) return sending.get(key);
+    const task = (async () => {
+      const previous = names.get(key);
+      if (previous && (await exists(previous))) return previous;
+      const filename = await upload(await encode(), name);
+      names.set(key, filename);
+      return filename;
+    })();
+    sending.set(key, task);
+    try {
+      return await task;
+    } finally {
+      sending.delete(key);
+    }
+  };
+}

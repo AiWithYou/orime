@@ -5,11 +5,13 @@ use axum::{
         DefaultBodyLimit, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, Request, StatusCode, header},
+    http::{Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+mod performance;
+mod records;
 use futures_util::{SinkExt, StreamExt};
 use orime::{extension_list, local_request, valid_job_id, valid_upstream};
 use std::{
@@ -37,6 +39,7 @@ async fn atomic_write(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<(
 
 struct App {
     upstream: String,
+    deferred: bool,
     client: reqwest::Client,
     shutting_down: AtomicBool,
 }
@@ -56,6 +59,7 @@ async fn main() {
         .expect("invalid CANVAS_PORT");
     let app = Arc::new(App {
         upstream,
+        deferred: performance::defer_start().await,
         shutting_down: AtomicBool::new(false),
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -68,14 +72,26 @@ async fn main() {
         .route("/extensions/orime.js", get(bridge))
         .route("/canvas-api/status", get(status))
         .route(
+            "/canvas-api/performance",
+            get(performance::get).post(performance::save),
+        )
+        .route("/canvas-api/comfy/start", post(performance::start))
+        .route("/canvas-api/comfy/release", post(performance::release))
+        .route(
             "/canvas-api/health",
-            get(|| async {
-                axum::Json(serde_json::json!({"service":"orime","pid":std::process::id()}))
+            get(|State(app): State<Arc<App>>| async move {
+                axum::Json(serde_json::json!({
+                    "service": "orime",
+                    "pid": std::process::id(),
+                    "deferred": app.deferred,
+                }))
             }),
         )
         .route("/canvas-api/shutdown", post(shutdown))
-        .route("/canvas-api/jobs", get(jobs))
-        .route("/canvas-api/drafts", get(drafts).post(save_draft))
+        .route("/canvas-api/jobs", get(records::jobs))
+        .route("/canvas-api/jobs/{id}", get(records::job))
+        .route("/canvas-api/drafts", get(records::drafts).post(save_draft))
+        .route("/canvas-api/drafts/{id}", get(records::draft))
         .route_service(
             "/canvas-api/recipes.mjs",
             tower_http::services::ServeFile::new("adapters/recipes.mjs"),
@@ -97,11 +113,22 @@ async fn main() {
 }
 async fn guard(request: Request<Body>, next: Next) -> Response {
     let h = request.headers();
-    if !local_request(
-        h.get("host").and_then(|v| v.to_str().ok()).unwrap_or(""),
-        h.get("origin").and_then(|v| v.to_str().ok()),
-    ) {
+    let host = h.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let origin = h.get("origin").and_then(|v| v.to_str().ok());
+    if !local_request(host, origin) {
         return (StatusCode::FORBIDDEN, "Local origin required").into_response();
+    }
+    if request.method() == "POST"
+        && matches!(
+            request.uri().path(),
+            "/canvas-api/shutdown"
+                | "/canvas-api/performance"
+                | "/canvas-api/comfy/start"
+                | "/canvas-api/comfy/release"
+        )
+        && !orime::valid_control_origin(host, origin)
+    {
+        return (StatusCode::FORBIDDEN, "Matching local Origin required").into_response();
     }
     if h.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("cross-site")
         && !(request.method() == "GET"
@@ -117,22 +144,13 @@ async fn guard(request: Request<Body>, next: Next) -> Response {
 }
 async fn shutdown(
     State(s): State<Arc<App>>,
-    headers: HeaderMap,
     axum::Json(_): axum::Json<serde_json::Value>,
 ) -> Response {
-    if !orime::valid_shutdown_origin(
-        headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or(""),
-        headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()),
-    ) {
-        return (StatusCode::FORBIDDEN, "Matching local Origin required").into_response();
-    }
     if s.shutting_down.swap(true, Ordering::SeqCst) {
         return (StatusCode::CONFLICT, "Shutdown already in progress").into_response();
     }
-    let result = tokio::task::spawn_blocking(stop_owned_comfy).await;
+    let result =
+        tokio::task::spawn_blocking(|| launcher("stop-orime.ps1", &["-KeepProcessId"])).await;
     if let Err(error) = result.unwrap_or_else(|e| Err(e.to_string())) {
         s.shutting_down.store(false, Ordering::SeqCst);
         return (
@@ -149,15 +167,18 @@ async fn shutdown(
     axum::Json(serde_json::json!({"status":"stopping"})).into_response()
 }
 #[cfg(windows)]
-fn stop_owned_comfy() -> Result<(), String> {
+fn launcher(script_name: &str, args: &[&str]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     let script = std::env::current_dir()
         .map_err(|e| e.to_string())?
-        .join("stop-orime.ps1");
+        .join(script_name);
     if !script.is_file() {
-        return Err("stop-orime.ps1 がありません".into());
+        return Err(format!("{script_name} がありません"));
     }
-    let output = std::process::Command::new("powershell.exe")
+    // A long-lived ComfyUI can inherit PowerShell's pipes. Wait for the
+    // launcher process only, leaving diagnostics in the server's stderr log.
+    let status = std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -166,21 +187,22 @@ fn stop_owned_comfy() -> Result<(), String> {
             "-File",
         ])
         .arg(script)
-        .arg("-KeepProcessId")
+        .args(args)
         .arg(std::process::id().to_string())
         .creation_flags(0x08000000)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
         .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr)
-            .chars()
-            .take(1000)
-            .collect());
+    if !status.success() {
+        return Err(format!(
+            "{script_name} の実行に失敗しました。.run のログを確認してください。"
+        ));
     }
     Ok(())
 }
 #[cfg(not(windows))]
-fn stop_owned_comfy() -> Result<(), String> {
+fn launcher(_: &str, _: &[&str]) -> Result<(), String> {
     // The managed launcher is Windows-only; other platforms stop just Orime.
     Ok(())
 }
@@ -204,49 +226,6 @@ async fn bridge() -> impl IntoResponse {
             .await
             .unwrap_or_else(|_| include_str!("../bridge/canvas.js").into()),
     )
-}
-async fn jobs() -> Response {
-    let mut records = Vec::new();
-    if let Ok(mut dir) = tokio::fs::read_dir("data/jobs").await {
-        while let Ok(Some(entry)) = dir.next_entry().await {
-            if entry.path().extension().is_some_and(|e| e == "json")
-                && let Ok(bytes) = tokio::fs::read(entry.path()).await
-                && let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            {
-                if let Ok(receipt) = tokio::fs::read(entry.path().with_extension("cancel")).await {
-                    value["cancelRequested"] = true.into();
-                    if !matches!(value["status"].as_str(), Some("完了" | "失敗" | "停止")) {
-                        value["status"] = if receipt == b"stopped" {
-                            "停止"
-                        } else {
-                            "停止要求中"
-                        }
-                        .into();
-                    }
-                }
-                records.push(value);
-            }
-        }
-    }
-    records.sort_by_key(|v| std::cmp::Reverse(v["created"].as_u64().unwrap_or(0)));
-    records.truncate(100);
-    axum::Json(records).into_response()
-}
-async fn drafts() -> Response {
-    let mut records = Vec::new();
-    if let Ok(mut dir) = tokio::fs::read_dir("data/drafts").await {
-        while let Ok(Some(entry)) = dir.next_entry().await {
-            if entry.path().extension().is_some_and(|e| e == "json")
-                && let Ok(bytes) = tokio::fs::read(entry.path()).await
-                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            {
-                records.push(value);
-            }
-        }
-    }
-    records.sort_by_key(|v| std::cmp::Reverse(v["created"].as_u64().unwrap_or(0)));
-    records.truncate(30);
-    axum::Json(records).into_response()
 }
 async fn save_draft(axum::Json(mut value): axum::Json<serde_json::Value>) -> Response {
     if !orime::valid_draft(&value) {
@@ -424,27 +403,16 @@ async fn proxy(State(s): State<Arc<App>>, request: Request<Body>) -> Response {
     }
     if let Some(submitted) = submitted {
         return match response.json::<serde_json::Value>().await {
-            Ok(value) => {
+            Ok(mut value) => {
                 if status.is_success()
                     && let Some(id) = value["prompt_id"].as_str().filter(|id| valid_job_id(id))
                 {
-                    let created = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let metadata = &submitted["extra_data"]["aikimi"];
-                    let record = serde_json::json!({"id":id,"created":created,"status":"未確認","family":metadata["family"].as_str().unwrap_or("ComfyUI"),"prompt":metadata["prompt"].as_str().unwrap_or(""),"workflow":submitted["extra_data"]["extra_pnginfo"]["workflow"],"api":submitted["prompt"],"images":[]});
-                    if let Err(e) = async {
-                        tokio::fs::create_dir_all("data/jobs").await?;
-                        atomic_write(
-                            format!("data/jobs/{id}.json"),
-                            &serde_json::to_vec(&record).unwrap(),
-                        )
-                        .await
-                    }
-                    .await
-                    {
+                    let saved = records::save_job(id, &submitted).await;
+                    if let Err(e) = &saved {
                         eprintln!("Cannot persist job {id}: {e}");
+                    }
+                    if submitted["extra_data"]["aikimi"].is_object() {
+                        value["orime_saved"] = saved.is_ok().into();
                     }
                 }
                 (status, axum::Json(value)).into_response()

@@ -95,24 +95,6 @@ test("zoom keeps the same image point under the pointer, bounded by the image ed
   assert.ok(clampZoom(0.0125, 0.01) > 0.01);
 });
 
-test("undo and redo share a bounded mask history and repainting discards redo", async () => {
-  const { MaskHistory } = await import("../frontend/editor-controls.mjs");
-  const history = new MaskHistory();
-  const frame = (id) => ({ id, data: { byteLength: 32 * 1024 * 1024 } });
-  assert.equal(history.canUndo, false);
-  assert.equal(history.canRedo, false);
-  for (let i = 0; i < 3; i++) history.push(frame(i));
-  assert.equal(history.undo(frame(3)).id, 2);
-  assert.equal(history.undo(frame(2)).id, 1);
-  assert.equal(history.canUndo, false);
-  assert.equal(history.canRedo, true);
-  assert.equal(history.redo(frame(1)).id, 2);
-  history.push(frame(2));
-  assert.equal(history.canRedo, false);
-  assert.equal(history.undo(frame(4)).id, 2);
-  assert.equal(history.undo(frame(2)).id, 1);
-});
-
 test("SVG downloads regain their image MIME and numeric COMBOs retain their type", async () => {
   const {isSvgImage, normalizeImageBlob, matchComboValue} = await import("../frontend/api.mjs");
   const image = {filename: "art.SVG"};

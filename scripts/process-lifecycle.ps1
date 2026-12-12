@@ -1,3 +1,13 @@
+function Test-OrimePortListening([int]$Port) {
+    # A failed enumeration must fall back to the normal HTTP probe.
+    try {
+        return [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $Port
+    } catch { return $true }
+}
+function Test-OrimeComfyIdle($Queue) {
+    return $Queue.queue_running -is [array] -and $Queue.queue_running.Count -eq 0 -and
+        $Queue.queue_pending -is [array] -and $Queue.queue_pending.Count -eq 0
+}
 function Test-OrimeIdentity($Expected, $Actual) {
     $null -ne $Actual -and $Expected.Id -eq $Actual.Id -and
     "$($Expected.StartedUtcTicks)" -ceq "$($Actual.StartedUtcTicks)" -and
@@ -64,16 +74,27 @@ function Register-OrimeProcess($File, $Process) {
     $identity = Get-OrimeIdentity $Process
     Write-OrimeProcesses $File (@($entries | Where-Object { $_.Id -ne $identity.Id }) + @($identity))
 }
-function Save-OrimeDescendants($File) {
-    $owned = @(Read-OrimeProcesses $File)
-    if ($owned.Count) {
-        Write-OrimeProcesses $File @(Select-OrimeProcesses $owned @(Get-OrimeSnapshot))
-    }
+function Register-OrimeEngine($File, $ServerIdentity, $Process) {
+    # Only the engine tree belongs in this record alongside the server. Never
+    # adopt the PowerShell helper (a child of Orime during deferred startup).
+    $engine = Get-OrimeIdentity $Process
+    $tree = @(Select-OrimeProcesses @($engine) @(Get-OrimeSnapshot))
+    if (-not $tree.Count) { throw 'ComfyUI exited before startup completed.' }
+    Write-OrimeProcesses $File (@($ServerIdentity) + $tree)
 }
 function Enter-OrimeLifecycle($Directory) {
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
-    # Start and stop cannot race over the ownership record.
-    [IO.File]::Open((Join-Path $Directory 'lifecycle.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    # A release may still be checking the queue when the user exits.
+    $file = Join-Path $Directory 'lifecycle.lock'
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try { return [IO.File]::Open($file, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch [IO.IOException] {
+            # Retry only the Windows sharing violation, never other I/O errors.
+            if (($_.Exception.GetBaseException().HResult -band 0xffff) -ne 32 -or $wait.Elapsed.TotalSeconds -ge 15) { throw }
+            Start-Sleep -Milliseconds 75
+        }
+    }
 }
 function Stop-OrimeTargets($Targets) {
     $stopped = 0

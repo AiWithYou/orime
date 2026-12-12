@@ -23,11 +23,13 @@ import {
   api,
   post,
   download,
+  downloadURL,
   imageURL,
   isSvgImage,
   normalizeImageBlob,
   matchComboValue,
   upload,
+  inputExists,
   createBridge,
 } from "./api.mjs";
 import {
@@ -36,7 +38,12 @@ import {
   recipeBindings,
   inputChoices,
 } from "./graph.mjs";
-import { augmentRecipe, compositeMasked } from "./recipe-options.mjs";
+import {
+  augmentRecipe,
+  compositeMasked,
+  supportsEasyCache,
+  usesEasyCache,
+} from "./recipe-options.mjs";
 import {
   generationProgress,
   reconcileJob,
@@ -47,6 +54,7 @@ import {
 } from "./jobs.mjs";
 import {
   canvasInputs,
+  createInputCache,
   editableImageBindings,
   recipeImageBindings,
 } from "./canvas-inputs.mjs";
@@ -71,6 +79,8 @@ import {
 import ImageTools from "./ImageTools.jsx";
 import ResultPreview from "./ResultPreview.jsx";
 import ShutdownButton from "./ShutdownButton.jsx";
+import PerformanceSettings from "./PerformanceSettings.jsx";
+import { monitorComfy } from "./performance.mjs";
 import "./style.css";
 
 const families = [
@@ -177,6 +187,13 @@ function App({ onShutdown } = {}) {
   const [maskSource, setMaskSource] = useState(null);
   const [sourceSize, setSourceSize] = useState(null);
   const [showHistory, setShowHistory] = useState(false);
+  const [runtime, setRuntime] = useState(null);
+  const [pendingPreferences, setPendingPreferences] = useState(null);
+  const [loadNodes, setLoadNodes] = useState(false);
+  const [catalogReady, setCatalogReady] = useState(false);
+  const [waiting, setWaiting] = useState(null);
+  const monitor = useRef(),
+    autoRefresh = useRef(true);
   const [family, setFamily] = useState("sdxl"),
     [settings, setSettings] = useState(initial),
     [mode, setMode] = useState("canvas"),
@@ -211,10 +228,12 @@ function App({ onShutdown } = {}) {
     [drafts, setDrafts] = useState([]);
   const [references, setReferences] = useState([]);
   const referencePicker = useRef(null);
-  const referenceUploads = useRef(new WeakMap());
+  const [inputFile] = useState(() => createInputCache(upload, inputExists));
   const [scaleMp, setScaleMp] = useState(1);
   const [clientId] = useState(() => crypto.randomUUID());
   const progressPrompt = useRef(null);
+  const completedPrompt = useRef(null),
+    pollNow = useRef(null);
   const [progress, setProgress] = useState("");
   const ideogram = family === "ideogram-4.6" && !custom;
   const ideogramSupport = detectIdeogram46Support(info);
@@ -222,7 +241,35 @@ function App({ onShutdown } = {}) {
   const autoSize = ideogram && !!source && settings.autoSize !== false;
   const fixedSize = autoSize || (!!source && family === "sdxl");
   const svgRecipe = family === "unlimited-svg" && !custom;
+  const cacheOption = !custom && supportsEasyCache(family);
+  const compiledPrompt = topologyLocked ? workflow.current.prompt : null;
+  const cacheEnabled = useMemo(
+    () =>
+      cacheOption &&
+      (compiledPrompt ? usesEasyCache(compiledPrompt) : !!extras.easyCache),
+    [cacheOption, compiledPrompt, extras.easyCache],
+  );
+  const cacheUnavailable = connected && !info.EasyCache;
   const svgBackend = detectUnlimitedSvgBackend(info);
+  const preferences = runtime?.preferences;
+  const canRun =
+    !busy &&
+    !waiting &&
+    ((connected &&
+      catalogReady &&
+      (ready || preferences?.preloadNodes === false)) ||
+      (!connected && runtime?.deferred === true));
+  const archiveNeeds = workflow.current
+    ? "nodes"
+    : source || references.length
+      ? "engine"
+      : "local";
+  const restoreNeeds = (d) =>
+    d.workflow?.nodes || workflow.current
+      ? "nodes"
+      : d.canvasImage || d.canvasMask || d.canvasReferences?.length
+        ? "engine"
+        : archiveNeeds;
   const history = useMemo(
     () =>
       jobs.map((job) => ({
@@ -261,6 +308,7 @@ function App({ onShutdown } = {}) {
     setSettings((s) => ({ ...s, [key]: value }));
   };
   useEffect(() => {
+    setCatalogReady(Object.keys(info).length > 0);
     if (workflow.current) return;
     const picks = suggestModelFiles(family, info);
     if (!Object.keys(picks).length) return;
@@ -280,7 +328,11 @@ function App({ onShutdown } = {}) {
       return;
     }
     socket.onmessage = ({ data }) => {
-      const label = generationProgress(data, progressPrompt.current);
+      const label = generationProgress(data, progressPrompt.current, (id) => {
+        // A cached graph may finish before POST /prompt returns its ID.
+        completedPrompt.current = id;
+        if (id === progressPrompt.current) pollNow.current?.();
+      });
       if (label) setProgress(label);
     };
     socket.onclose = () => setProgress("");
@@ -305,28 +357,146 @@ function App({ onShutdown } = {}) {
       .catch(() => {});
   }, [family]);
   useEffect(() => {
-    let cancelled = false;
-    async function check() {
-      try {
-        const state = await api("/canvas-api/status");
-        if (cancelled) return;
-        setConnected(state.connected);
-        setMessage(state.connected ? "ComfyUI 接続済み" : "ComfyUI 未接続");
-        if (state.connected) {
-          const i = await api("/object_info");
-          if (!cancelled) setInfo(i);
-        }
-      } catch (e) {
-        if (!cancelled) setMessage("ComfyUI 未接続");
-      }
+    let disposed = false;
+    async function connect() {
+      const state = await api("/canvas-api/performance").catch(() => null);
+      if (disposed) return;
+      setRuntime(state);
+      autoRefresh.current = state?.preferences?.autoRefresh ?? true;
+      setLoadNodes(state?.preferences?.preloadNodes ?? true);
+      monitor.current = monitorComfy({
+        api,
+        deferred: state?.deferred,
+        autoRefresh: () => autoRefresh.current,
+        onConnection(online) {
+          setConnected(online);
+          if (!online) setCatalogReady(false);
+          setMessage(
+            online
+              ? "ComfyUI 接続済み"
+              : state?.deferred
+                ? "必要なときにComfyUIを起動します"
+                : "ComfyUI 未接続",
+          );
+        },
+        onInfo: setInfo,
+        onError: () => setMessage("モデル・ノード一覧を取得できません"),
+      });
     }
-    check();
-    const timer = setInterval(check, 15000);
+    connect();
     return () => {
-      cancelled = true;
-      clearInterval(timer);
+      disposed = true;
+      monitor.current?.dispose();
     };
   }, []);
+  async function changePreference(key, value) {
+    const next = { ...preferences, [key]: value };
+    setPendingPreferences(next);
+    try {
+      const prefs = await post("/canvas-api/performance", next);
+      autoRefresh.current = prefs.autoRefresh;
+      if (prefs.preloadNodes) setLoadNodes(true);
+      setRuntime((previous) => ({ ...previous, preferences: prefs }));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setPendingPreferences(null);
+    }
+  }
+
+  // Resolve the command against the latest render. The model choices and
+  // node definitions may have arrived while the first action was waiting.
+  async function runWaiting({ name, value }) {
+    const commands = {
+      generate,
+      save,
+      adopt,
+      preview: setPreview,
+      download: (image) => downloadURL(image.filename, imageURL(image)),
+      nodes: () => switchMode("nodes"),
+      tools: () => setToolsOpen(true),
+      template: openNodeTemplate,
+      family: selectFamily,
+      recipe: newRecipe,
+      async remove() {
+        await archive();
+        workflow.current = null;
+        clearBindings();
+        dirty.current = true;
+        setCustom(false);
+        newSource(null);
+      },
+      restore: restoreDraft,
+      async import(data) {
+        await loadForeign(data);
+        setDialog(false);
+      },
+      async reopen(job) {
+        const record =
+          job.workflow?.nodes || job.api
+            ? job
+            : await api("/canvas-api/jobs/" + encodeURIComponent(job.id));
+        const graph = record.workflow?.nodes ? record.workflow : record.api;
+        if (!graph) throw Error("この履歴にワークフローがありません。");
+        await loadForeign(graph);
+        setMode("nodes");
+        setShowHistory(false);
+      },
+    };
+    if (name === "refresh") return;
+    try {
+      await commands[name](value);
+    } catch (e) {
+      fail(e);
+    }
+  }
+  function available(needs) {
+    return (
+      needs === "local" ||
+      (connected && (needs === "engine" || (ready && catalogReady)))
+    );
+  }
+  function request(name, value, needs = "nodes") {
+    if (waiting) return;
+    const task = { name, value, needs };
+    if (available(needs)) return runWaiting(task);
+    if (!connected && !runtime?.managed)
+      return setError("ComfyUIを起動して接続を確認してください。");
+    if (needs === "nodes") setLoadNodes(true);
+    setWaiting(task);
+  }
+  useEffect(() => {
+    if (!waiting) return;
+    let cancelled = false;
+    function abort(error) {
+      if (cancelled) return;
+      setWaiting(null);
+      setError(error.message);
+    }
+    if (!connected) {
+      post("/canvas-api/comfy/start", {})
+        .then(() => monitor.current?.refresh())
+        .catch(abort);
+    } else if (!catalogReady) monitor.current?.refresh();
+    const timer = setTimeout(
+      () =>
+        abort(
+          Error(
+            "ComfyUIの準備が完了しません。接続と起動ログを確認してください。",
+          ),
+        ),
+      120000,
+    );
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [waiting]);
+  useEffect(() => {
+    if (!waiting || !available(waiting.needs)) return;
+    setWaiting(null);
+    runWaiting(waiting);
+  }, [waiting, connected, catalogReady, ready]);
   useEffect(() => {
     let disposed = false;
     async function recover() {
@@ -367,15 +537,15 @@ function App({ onShutdown } = {}) {
       if (inFlight) return;
       inFlight = true;
       try {
-        const queue = await api("/queue");
-        const updates = await Promise.all(
-          pending.map(async (job) =>
-            reconcileJob(
-              job,
-              await api("/history/" + encodeURIComponent(job.id)),
-              queue,
-            ),
-          ),
+        completedPrompt.current = null;
+        const histories = await Promise.all(
+          pending.map((job) => api("/history/" + encodeURIComponent(job.id))),
+        );
+        const queue = pending.some((job, i) => !histories[i][job.id])
+          ? await api("/queue")
+          : {};
+        const updates = pending.map((job, i) =>
+          reconcileJob(job, histories[i], queue),
         );
         if (stopped) return;
         setJobs((current) =>
@@ -385,8 +555,18 @@ function App({ onShutdown } = {}) {
         );
         const active = updates.find((j) => j.id === activeJob);
         if (active && (!pendingJob(active) || !shouldPollJob(active))) {
+          progressPrompt.current = null;
+          completedPrompt.current = null;
           setActiveJob(null);
           setBusy(false);
+          if (
+            active.status === "完了" &&
+            runtime?.managed &&
+            preferences.unloadModels
+          )
+            post("/canvas-api/comfy/release", {}).catch(() =>
+              setError("画像は生成されましたが、モデルの解放に失敗しました。"),
+            );
           setMessage(
             active.status === "完了"
               ? "生成が完了しました"
@@ -401,12 +581,15 @@ function App({ onShutdown } = {}) {
         inFlight = false;
       }
     };
+    pollNow.current = poll;
+    if (activeJob && completedPrompt.current === activeJob) poll();
     const timer = setInterval(poll, 2000);
     return () => {
       stopped = true;
+      pollNow.current = null;
       clearInterval(timer);
     };
-  }, [connected, activeJob, jobs]);
+  }, [connected, activeJob, jobs, runtime]);
   async function cancel(id) {
     try {
       const result = await cancelJob(api, post, id);
@@ -457,10 +640,7 @@ function App({ onShutdown } = {}) {
           "ComfyUIのノード画面を読み込み中です。しばらくお待ちください。",
         );
       if (!source) throw Error("先にキャンバスへ画像を読み込んでください。");
-      const image = await upload(
-        await canvas.current.imageBlob(false),
-        "tools-" + crypto.randomUUID() + ".png",
-      );
+      const image = await canvasFile();
       const prompt = templateWithImage(name, image);
       validatePrompt(prompt, info);
       await loadForeign(prompt);
@@ -476,16 +656,10 @@ function App({ onShutdown } = {}) {
     const tool = imageTools.find((t) => t.id === name);
     const fresh = await api("/object_info");
     setInfo(fresh);
-    const image = await upload(
-      await canvas.current.imageBlob(false),
-      "tool-" + crypto.randomUUID() + ".png",
-    );
+    const image = await canvasFile();
     const mask =
       tool.mask && canvas.current.hasMask()
-        ? await upload(
-            await canvas.current.imageBlob(true),
-            "mask-" + crypto.randomUUID() + ".png",
-          )
+        ? await canvasFile(true)
         : undefined;
     const prompt = buildImageTool(name, fresh, image, values, mask);
     validatePrompt(prompt, fresh);
@@ -504,27 +678,30 @@ function App({ onShutdown } = {}) {
     setMode("canvas");
     setMessage(tool.label + "の設定を開きました。「生成する」で実行できます");
   }
+  async function canvasFile(mask = false) {
+    const c = canvas.current;
+    const key = c.inputKey(mask);
+    const filename = await inputFile(
+      key,
+      () => c.imageBlob(mask, mask && !c.hasMask()),
+      (mask ? "mask-" : "canvas-") + crypto.randomUUID() + ".png",
+    );
+    if (canvas.current?.inputKey(mask) !== key)
+      throw Error("編集中の画像が変わりました。もう一度実行してください。");
+    return filename;
+  }
   async function uploadedReferences() {
     const names = [];
-    for (const ref of references) {
-      if (typeof ref === "string") {
-        names.push(ref);
-        continue;
-      }
-      const uploads = referenceUploads.current;
-      if (!uploads.has(ref)) {
-        uploads.set(
-          ref,
-          upload(ref, `ref-${crypto.randomUUID()}-${ref.name}`).catch(
-            (error) => {
-              uploads.delete(ref);
-              throw error;
-            },
-          ),
-        );
-      }
-      names.push(await uploads.get(ref));
-    }
+    for (const ref of references)
+      names.push(
+        typeof ref === "string"
+          ? ref
+          : await inputFile(
+              ref,
+              () => ref,
+              `ref-${crypto.randomUUID()}-${ref.name}`,
+            ),
+      );
     return names;
   }
 
@@ -559,15 +736,9 @@ function App({ onShutdown } = {}) {
     let canvasImage = null,
       canvasMask = null;
     if (source && sameGraph) {
-      canvasImage = await upload(
-        await canvas.current.imageBlob(false),
-        "draft-" + crypto.randomUUID() + ".png",
-      );
+      canvasImage = await canvasFile();
       if (!svgRecipe && canvas.current.hasMask())
-        canvasMask = await upload(
-          await canvas.current.imageBlob(true),
-          "draft-mask-" + crypto.randomUUID() + ".png",
-        );
+        canvasMask = await canvasFile(true);
     }
     const editable = snap
       ? editableImageBindings(snap, imageBindings.current)
@@ -583,13 +754,7 @@ function App({ onShutdown } = {}) {
         imageWidth: canvas.current.size[0],
         imageHeight: canvas.current.size[1],
       };
-      if (canWriteMask)
-        values.mask =
-          canvasMask ||
-          (await upload(
-            await canvas.current.imageBlob(true, true),
-            "draft-mask-" + crypto.randomUUID() + ".png",
-          ));
+      if (canWriteMask) values.mask = canvasMask || (await canvasFile(true));
       snap = await bridge.current.call("patch", {
         graphId: snap.graphId,
         bindings: editable,
@@ -660,6 +825,14 @@ function App({ onShutdown } = {}) {
     setDialog(false);
     setMode("canvas");
   }
+  async function openDraft(id) {
+    try {
+      const draft = await api("/canvas-api/drafts/" + encodeURIComponent(id));
+      return request("restore", draft, restoreNeeds(draft));
+    } catch (e) {
+      setError(e.message);
+    }
+  }
   async function newRecipe() {
     try {
       await archive();
@@ -718,7 +891,7 @@ function App({ onShutdown } = {}) {
       fail(e);
     }
   }
-  async function sync(uploadImages = true) {
+  async function sync() {
     if (!ready)
       throw Error(
         "ComfyUIのノード画面を読み込み中です。しばらくお待ちください。",
@@ -727,6 +900,10 @@ function App({ onShutdown } = {}) {
       throw Error("SVGに変換する画像を読み込んでください。");
     if (dirty.current && svgRecipe && !svgBackend)
       throw Error("ComfyUI-UnlimitedSVGの変換ノードとSaveSVGNodeが必要です。");
+    if (dirty.current && cacheOption && extras.easyCache && cacheUnavailable)
+      throw Error(
+        "ComfyUIにEasyCacheがありません。設定で「生成を高速化」をオフにしてください。",
+      );
     if (ideogram) {
       const url = "/canvas-api/recipes.mjs";
       const { readIdeogramControls } = await import(/* @vite-ignore */ url);
@@ -752,13 +929,16 @@ function App({ onShutdown } = {}) {
         }
       }
     }
-    if (source && !dirty.current && uploadImages) {
-      const current = await bridge.current.call("snapshot");
+    let current;
+    const imageValues = {};
+    let editable = [];
+    if (source && !dirty.current) {
+      current = await bridge.current.call("snapshot");
       if (current.graphId !== workflow.current?.graphId)
         throw Error(
           "別のワークフローに切り替わりました。ノード画面から戻ってください。",
         );
-      const editable = editableImageBindings(current, imageBindings.current);
+      editable = editableImageBindings(current, imageBindings.current);
       const canWriteMask = editable.some((b) => b.key === "mask");
       if (!editable.some((b) => b.key === "image"))
         throw Error(
@@ -768,25 +948,15 @@ function App({ onShutdown } = {}) {
         throw Error(
           "このレシピにはマスク処理がありません。「新規レシピ」で現在のグラフを保存すると、マスクを組み込めます。",
         );
-      const image = await upload(
-        await canvas.current.imageBlob(false),
-        "canvas-" + crypto.randomUUID() + ".png",
-      );
       const values = {
-        image,
+        image: await canvasFile(),
         imageWidth: canvas.current.size[0],
         imageHeight: canvas.current.size[1],
       };
-      if (canWriteMask)
-        values.mask = await upload(
-          await canvas.current.imageBlob(true, !canvas.current.hasMask()),
-          "mask-" + crypto.randomUUID() + ".png",
-        );
-      await bridge.current.call("patch", {
-        graphId: workflow.current?.graphId,
-        bindings: editable,
-        values,
-      });
+      if (canWriteMask) values.mask = await canvasFile(true);
+      for (const b of editable)
+        if (current.prompt[b.nodeId].inputs[b.input] !== values[b.key])
+          imageValues[b.key] = values[b.key];
     }
     if (dirty.current) {
       const s = {
@@ -811,15 +981,9 @@ function App({ onShutdown } = {}) {
       }
       let maskFile;
       if (source) {
-        s.image = await upload(
-          await canvas.current.imageBlob(false),
-          "canvas-" + crypto.randomUUID() + ".png",
-        );
+        s.image = await canvasFile();
         if (!svgRecipe && canvas.current.hasMask()) {
-          maskFile = await upload(
-            await canvas.current.imageBlob(true),
-            "mask-" + crypto.randomUUID() + ".png",
-          );
+          maskFile = await canvasFile(true);
           s.mask = caps?.supportsMask ? maskFile : false;
         }
       }
@@ -844,18 +1008,28 @@ function App({ onShutdown } = {}) {
       bindings.current = recipeBindings(basePrompt);
       workflow.current = await bridge.current.call("load-api", { prompt });
       dirty.current = false;
-    } else if (!custom) {
-      const values = Object.fromEntries(
-        [...changed.current]
-          .filter((k) => !blocked[k])
-          .map((k) => [k, settings[k]]),
-      );
-      workflow.current = await bridge.current.call("patch", {
-        graphId: workflow.current?.graphId,
-        bindings: bindings.current,
-        values,
-      });
-    } else workflow.current = await bridge.current.call("snapshot");
+    } else {
+      const values = custom
+        ? {}
+        : Object.fromEntries(
+            [...changed.current]
+              .filter((k) => !blocked[k])
+              .map((k) => [k, settings[k]]),
+          );
+      Object.assign(values, imageValues);
+      const snap = Object.keys(values).length
+        ? await bridge.current.call("patch", {
+            graphId: workflow.current?.graphId,
+            bindings: [...bindings.current, ...editable],
+            values,
+          })
+        : current || (await bridge.current.call("snapshot"));
+      if (snap.graphId !== workflow.current?.graphId)
+        throw Error(
+          "別のワークフローに切り替わりました。ノード画面から戻ってください。",
+        );
+      workflow.current = snap;
+    }
     changed.current.clear();
     return workflow.current;
   }
@@ -932,6 +1106,7 @@ function App({ onShutdown } = {}) {
       const snap = await sync();
       validatePrompt(snap.prompt, info);
       progressPrompt.current = null;
+      completedPrompt.current = null;
       setProgress("");
       const result = await post("/prompt", {
         prompt: snap.prompt,
@@ -952,8 +1127,9 @@ function App({ onShutdown } = {}) {
           status: "生成中",
           family: custom ? "カスタム" : family,
           prompt: custom ? "" : settings.prompt,
-          workflow: snap.workflow,
-          api: snap.prompt,
+          ...(result.orime_saved === true
+            ? { hasGraph: true }
+            : { workflow: snap.workflow, api: snap.prompt }),
           images: [],
           created: Date.now(),
         },
@@ -987,10 +1163,9 @@ function App({ onShutdown } = {}) {
     try {
       const data = JSON.parse(await f.text());
       if (data.nodes && data.extra?.aikimi)
-        await restoreDraft({ ...data.extra.aikimi, workflow: data });
-      else if (data.aikimiDraft) await restoreDraft(data);
-      else await loadForeign(data);
-      setDialog(false);
+        return request("restore", { ...data.extra.aikimi, workflow: data });
+      if (data.aikimiDraft) return request("restore", data, restoreNeeds(data));
+      return request("import", data);
     } catch (e) {
       fail(e);
     }
@@ -1039,40 +1214,38 @@ function App({ onShutdown } = {}) {
     const response = await fetch(imageURL(image));
     if (!response.ok)
       throw Error("画像を読み込めません。保存先を確認してください。");
-    return readImageData(normalizeImageBlob(image, await response.blob()));
+    return decodeImage(normalizeImageBlob(image, await response.blob()));
   }
-  async function readImageData(blob) {
-    const data = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(Error("画像を読み込めませんでした"));
-      reader.readAsDataURL(blob);
-    });
-    await new Promise((resolve, reject) => {
-      const probe = new Image();
-      probe.onload = () => {
-        if (probe.width < 1 || probe.height < 1)
-          reject(Error("画像の幅と高さは1ピクセル以上にしてください。"));
-        else if (probe.width * probe.height > 21_000_000)
-          reject(Error("編集画像は21MP以下にしてください。"));
-        else resolve();
-      };
-      probe.onerror = () =>
-        reject(
-          Error(
-            "画像を読み込めませんでした。PNG・JPEGなどの画像を選んでください。",
-          ),
-        );
-      probe.src = data;
-    });
-    return data;
+  async function decodeImage(blob) {
+    const image = new Image();
+    const url = URL.createObjectURL(blob);
+    try {
+      await new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () =>
+          reject(
+            Error(
+              "画像を読み込めませんでした。PNG・JPEGなどの画像を選んでください。",
+            ),
+          );
+        image.src = url;
+      });
+      if (image.width < 1 || image.height < 1)
+        throw Error("画像の幅と高さは1ピクセル以上にしてください。");
+      if (image.width * image.height > 21_000_000)
+        throw Error("編集画像は21MP以下にしてください。");
+      return image;
+    } finally {
+      image.onload = image.onerror = null;
+      URL.revokeObjectURL(url);
+    }
   }
   async function openFile(file) {
     if (!file?.type.startsWith("image/")) return;
     try {
       if (file.size > 64 * 1024 * 1024)
         throw Error("画像は64MB以下にしてください。");
-      await startEdit(await readImageData(file));
+      await startEdit(await decodeImage(file));
     } catch (error) {
       setError(error.message);
     }
@@ -1159,6 +1332,10 @@ function App({ onShutdown } = {}) {
   }, []);
   useEffect(() => {
     const handler = (event) => {
+      if (waiting) {
+        if (event.key === "Escape") setWaiting(null);
+        return;
+      }
       if (event.key === "Escape") {
         if (dialog) {
           setDialog(false);
@@ -1178,8 +1355,8 @@ function App({ onShutdown } = {}) {
       const action = shortcutAction(event);
       if (!action) return;
       event.preventDefault();
-      if (action === "generate" && connected && ready && !busy) generate();
-      if (action === "save" && ready && !busy) save();
+      if (action === "generate" && canRun) request("generate");
+      if (action === "save" && !busy) request("save", null, archiveNeeds);
       if (!source) return;
       if (
         svgRecipe &&
@@ -1198,7 +1375,7 @@ function App({ onShutdown } = {}) {
   });
   return (
     <main>
-      <header>
+      <header inert={!!waiting}>
         <h1 title="Orime — ComfyUI Canvas">
           <svg
             width="26"
@@ -1228,7 +1405,7 @@ function App({ onShutdown } = {}) {
           <button
             className={mode === "nodes" ? "active" : ""}
             aria-pressed={mode === "nodes"}
-            onClick={() => switchMode("nodes")}
+            onClick={() => request("nodes")}
           >
             <Workflow size={16} />
             ノード
@@ -1238,15 +1415,15 @@ function App({ onShutdown } = {}) {
           <button
             aria-label="画像ツール"
             title="画像ツール"
-            disabled={!connected || !ready || busy || mode !== "canvas"}
-            onClick={() => setToolsOpen(true)}
+            disabled={!canRun || mode !== "canvas"}
+            onClick={() => request("tools")}
           >
             <SlidersHorizontal size={18} />
             画像ツール
           </button>
           <button
             disabled={busy}
-            onClick={save}
+            onClick={() => request("save", null, archiveNeeds)}
             title="ワークフロー・下書きを保存 (Ctrl+S)"
           >
             <Save size={18} />
@@ -1271,6 +1448,7 @@ function App({ onShutdown } = {}) {
         </div>
       </header>
       <div
+        inert={!!waiting}
         className={`workspace${mode === "nodes" ? " node-mode" : ""}${historyHidden ? " history-hidden" : ""}`}
       >
         <aside className="inspector">
@@ -1281,7 +1459,9 @@ function App({ onShutdown } = {}) {
                   モデル
                   <select
                     value={family}
-                    onChange={(e) => selectFamily(e.target.value)}
+                    onChange={(e) =>
+                      request("family", e.target.value, archiveNeeds)
+                    }
                   >
                     {families.map(([id, name]) => (
                       <option key={id} value={id}>
@@ -1316,7 +1496,7 @@ function App({ onShutdown } = {}) {
                 {custom ? "カスタムグラフ" : "ノード連携中"}
                 <button
                   title="現在のグラフを保存して新しいレシピへ"
-                  onClick={newRecipe}
+                  onClick={() => request("recipe", null, archiveNeeds)}
                 >
                   新規レシピ
                 </button>
@@ -1770,6 +1950,7 @@ function App({ onShutdown } = {}) {
                 >
                   LoRA・拡大{" "}
                   <small>
+                    {cacheEnabled && "高速 · "}
                     {extras.loras.filter((l) => l.name).length}件 ·{" "}
                     {extras.scale}×{extras.upscaler ? " + 超解像" : ""}
                   </small>
@@ -1885,8 +2066,8 @@ function App({ onShutdown } = {}) {
             <button
               className="primary generate"
               title="生成する (Ctrl+Enter)"
-              disabled={!connected || busy || !ready}
-              onClick={generate}
+              disabled={!canRun}
+              onClick={() => request("generate")}
             >
               <Sparkles size={21} />
               {busy ? (activeJob && progress) || "生成中…" : "生成する"}
@@ -1910,8 +2091,10 @@ function App({ onShutdown } = {}) {
           onAdopt={() => adopt(result.image).catch(fail)}
           onDismissResult={() => setResultJob(null)}
           maskEnabled={!svgRecipe}
+          maskHistoryMiB={preferences?.maskHistoryMiB}
           pasteActive={
             mode === "canvas" &&
+            !waiting &&
             !dialog &&
             !toolsOpen &&
             !preview &&
@@ -1922,18 +2105,7 @@ function App({ onShutdown } = {}) {
           onDimensions={setSourceSize}
           onSource={newSource}
           onOpenFile={openFile}
-          onRemove={async () => {
-            try {
-              await archive();
-              workflow.current = null;
-              clearBindings();
-              dirty.current = true;
-              setCustom(false);
-              newSource(null);
-            } catch (e) {
-              fail(e);
-            }
-          }}
+          onRemove={() => request("remove", null, archiveNeeds)}
           onError={fail}
           tool={tool}
           setTool={setTool}
@@ -1980,19 +2152,23 @@ function App({ onShutdown } = {}) {
                   <button
                     className={svg ? "thumb thumb-svg" : "thumb"}
                     title="生成結果を拡大"
-                    onClick={() => setPreview(key)}
+                    onClick={() => request("preview", key, "engine")}
                     aria-current={result?.key === key ? "true" : undefined}
                   >
-                    <img
-                      loading="lazy"
-                      src={url}
-                      alt={job.prompt || "生成結果"}
-                    />
+                    {connected ? (
+                      <img
+                        loading="lazy"
+                        src={url}
+                        alt={job.prompt || "生成結果"}
+                      />
+                    ) : (
+                      "画像を表示"
+                    )}
                   </button>
                   <div className="result-actions">
                     <button
                       title="編集に使う"
-                      onClick={() => adopt(image).catch(fail)}
+                      onClick={() => request("adopt", image, "engine")}
                     >
                       <Pencil size={13} />
                       編集に使う
@@ -2001,6 +2177,11 @@ function App({ onShutdown } = {}) {
                       title={svg ? "SVGを保存" : "画像を保存"}
                       href={url}
                       download={image.filename}
+                      onClick={(e) => {
+                        if (connected) return;
+                        e.preventDefault();
+                        request("download", image, "engine");
+                      }}
                     >
                       <Download size={15} />
                     </a>
@@ -2014,21 +2195,11 @@ function App({ onShutdown } = {}) {
                   <span>{job.error}</span>
                 </details>
               )}
-              {(job.workflow?.nodes || job.api) && (
+              {(job.hasGraph || job.workflow?.nodes || job.api) && (
                 <button
                   className="reopen"
                   title="このワークフローを開く"
-                  onClick={async () => {
-                    try {
-                      await loadForeign(
-                        job.workflow?.nodes ? job.workflow : job.api,
-                      );
-                      setMode("nodes");
-                      setShowHistory(false);
-                    } catch (e) {
-                      fail(e);
-                    }
-                  }}
+                  onClick={() => request("reopen", job)}
                 >
                   <RotateCcw size={14} />
                   ノードで開く
@@ -2037,7 +2208,7 @@ function App({ onShutdown } = {}) {
             </article>
           ))}
         </aside>
-        {connected && (
+        {loadNodes && (connected || ready) && (
           <iframe
             ref={iframe}
             className={"node-frame " + (mode === "nodes" ? "visible" : "")}
@@ -2049,14 +2220,14 @@ function App({ onShutdown } = {}) {
         )}
       </div>
       {error && (
-        <div role="alert" className="error">
+        <div role="alert" className="error" inert={!!waiting}>
           <span>{error}</span>
           <button title="閉じる" onClick={() => setError("")}>
             <X size={18} />
           </button>
         </div>
       )}
-      <footer>
+      <footer inert={!!waiting}>
         <span className={"status-dot " + (connected ? "online" : "")} />
         <span className="status-message" role="status">
           {(busy && activeJob && progress) || message}
@@ -2090,6 +2261,7 @@ function App({ onShutdown } = {}) {
       {dialog && (
         <div
           className="dialog-backdrop"
+          inert={!!waiting}
           onClick={(e) => {
             if (e.target === e.currentTarget) setDialog(false);
           }}
@@ -2099,6 +2271,23 @@ function App({ onShutdown } = {}) {
               <h2>設定</h2>
               <button title="閉じる" onClick={() => setDialog(false)}>
                 <X />
+              </button>
+            </div>
+            <div className="catalog-actions">
+              <span>{connected ? "ComfyUI 接続済み" : "ComfyUI 未接続"}</span>
+              <button
+                onClick={() =>
+                  connected || !runtime?.managed
+                    ? monitor.current?.refresh()
+                    : request("refresh", null, "engine")
+                }
+                disabled={busy}
+              >
+                {connected
+                  ? "一覧を更新"
+                  : runtime?.managed
+                    ? "ComfyUIを起動"
+                    : "接続を確認"}
               </button>
             </div>
             <fieldset disabled={!!workflow.current && !dirty.current}>
@@ -2244,6 +2433,37 @@ function App({ onShutdown } = {}) {
                 </fieldset>
               </details>
             )}
+            <PerformanceSettings
+              runtime={runtime}
+              pending={pendingPreferences}
+              onChange={changePreference}
+            >
+              {cacheOption && (
+                <label className="performance-toggle">
+                  <input
+                    type="checkbox"
+                    name="easyCache"
+                    checked={cacheEnabled}
+                    disabled={
+                      topologyLocked || (cacheUnavailable && !extras.easyCache)
+                    }
+                    onChange={(e) =>
+                      setExtras({ ...extras, easyCache: e.target.checked })
+                    }
+                  />
+                  <span>
+                    生成を高速化（EasyCache）
+                    <small>
+                      {topologyLocked
+                        ? "切り替えるには「新規レシピ」を選びます。"
+                        : cacheUnavailable
+                          ? "接続中のComfyUIにEasyCacheがありません。"
+                          : "このレシピの途中計算を再利用します。同じシードでも細部が変わります。"}
+                    </small>
+                  </span>
+                </label>
+              )}
+            </PerformanceSettings>
             <details>
               <summary>画像ツールのテンプレート</summary>
               <p>
@@ -2251,14 +2471,14 @@ function App({ onShutdown } = {}) {
               </p>
               <div className="dialog-actions">
                 <button
-                  disabled={!source || !ready || busy}
-                  onClick={() => openNodeTemplate("tools")}
+                  disabled={!source || !canRun}
+                  onClick={() => request("template", "tools")}
                 >
                   切り抜き・2倍超解像
                 </button>
                 <button
-                  disabled={!source || !ready || busy}
-                  onClick={() => openNodeTemplate("canny")}
+                  disabled={!source || !canRun}
+                  onClick={() => request("template", "canny")}
                 >
                   SDXL・輪郭指定
                 </button>
@@ -2272,7 +2492,7 @@ function App({ onShutdown } = {}) {
                   <button
                     className="draft-row"
                     key={d.id}
-                    onClick={() => restoreDraft(d).catch(fail)}
+                    onClick={() => openDraft(d.id)}
                   >
                     {new Date(d.created).toLocaleString()} · {d.family}
                   </button>
@@ -2284,7 +2504,7 @@ function App({ onShutdown } = {}) {
                 <Upload size={16} />
                 ワークフローを開く
               </button>
-              <button onClick={save}>
+              <button onClick={() => request("save", null, archiveNeeds)}>
                 <Download size={16} />
                 書き出す
               </button>
@@ -2295,16 +2515,34 @@ function App({ onShutdown } = {}) {
               type="file"
               accept=".json"
               onChange={(e) => {
-                importWorkflow(e.target.files[0]);
+                const selected = e.target.files[0];
                 e.target.value = "";
+                return importWorkflow(selected);
               }}
             />
-            <p>
-              ComfyUI: {connected ? "接続済み" : "未接続"}。接続先は起動時の
-              COMFY_URL で指定できます。
-            </p>
             <button className="primary" onClick={() => setDialog(false)}>
               完了
+            </button>
+          </section>
+        </div>
+      )}
+      {waiting && (
+        <div className="dialog-backdrop startup-wait">
+          <section
+            className="dialog"
+            role="dialog"
+            aria-label="起動待ち"
+            aria-modal={true}
+          >
+            <span role="status">
+              {!connected
+                ? "ComfyUIを起動しています…"
+                : !catalogReady
+                  ? "モデル一覧を取得しています…"
+                  : "ノード画面を準備しています…"}
+            </span>
+            <button onClick={() => setWaiting(null)} autoFocus>
+              待機をやめる
             </button>
           </section>
         </div>

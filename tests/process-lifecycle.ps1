@@ -17,6 +17,20 @@ Assert-Ids '' (Select-OrimeProcesses @($root) @((Entry 10 1 100 'C:\other\python
 Assert-Ids '10' (Select-OrimeProcesses @($root) @($root,(Entry 11 10 99 $root.Path))) 'Older process cannot be a child of a newer root.'
 Assert-Ids '11,12' (Select-OrimeProcesses @($root,$child) @($child,$grandchild,$unrelated)) 'Recorded child survives wrapper exit.'
 Assert-Ids '' (Select-OrimeProcesses @() @($root,$child,$unrelated)) 'Unrecorded server is never adopted.'
+if (Test-OrimeComfyIdle $null) { throw 'Missing queue must not count as idle.' }
+if (Test-OrimeComfyIdle ([pscustomobject]@{queue_running=@()})) { throw 'Partial queue must not count as idle.' }
+if (Test-OrimeComfyIdle ([pscustomobject]@{queue_running=@(1); queue_pending=@()})) { throw 'Running job must block release.' }
+if (Test-OrimeComfyIdle ([pscustomobject]@{queue_running=@(); queue_pending=@(1)})) { throw 'Waiting job must block release.' }
+if (-not (Test-OrimeComfyIdle ([pscustomobject]@{queue_running=@(); queue_pending=@()}))) { throw 'An empty queue permits release.' }
+$probeListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+try {
+    $probeListener.Start()
+    $probePort = $probeListener.LocalEndpoint.Port
+    if (-not (Test-OrimePortListening $probePort)) { throw 'Existing listener was missed.' }
+} finally {
+    $probeListener.Stop()
+}
+if (Test-OrimePortListening $probePort) { throw 'Closed port should not incur an HTTP timeout.' }
 Write-Output 'Process ownership checks passed.'
 
 # Real-process check: an owned wrapper/child stops, an independent process stays.
@@ -30,6 +44,27 @@ $parentEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pa
 $ownedProcess = $null
 $independent = $null
 try {
+    # A user can close Orime as soon as the result appears, while automatic
+    # model release still holds the process record lock.
+    $acquired = [Threading.ManualResetEventSlim]::new()
+    $holder = [PowerShell]::Create()
+    $lockFile = Join-Path $directory 'lifecycle.lock'
+    try {
+        $null = $holder.AddScript({
+            param($File,$Acquired)
+            $other = [IO.File]::Open($File, 'OpenOrCreate', 'ReadWrite', 'None')
+            try { $Acquired.Set(); Start-Sleep -Milliseconds 250 } finally { $other.Dispose() }
+        }).AddArgument($lockFile).AddArgument($acquired)
+        $task = $holder.BeginInvoke()
+        if (-not $acquired.Wait(5000)) { throw 'Could not acquire test lock.' }
+        $nextLock = Enter-OrimeLifecycle $directory
+        $nextLock.Dispose()
+    } finally {
+        if ($task) { $null = $holder.EndInvoke($task) }
+        $holder.Dispose()
+        $acquired.Dispose()
+        if (Test-Path -LiteralPath $lockFile) { Remove-Item -LiteralPath $lockFile }
+    }
     $unicodePath = 'C:\' + [char]0x753B + [char]0x50CF + '\orime.exe'
     $unicodeEntry = Entry 25 1 100 $unicodePath
     Write-OrimeProcesses $file @($unicodeEntry)
@@ -45,7 +80,7 @@ try {
         Start-Sleep -Milliseconds 100
     }
     if ($tree.Count -lt 2) { throw 'Child process was not observed.' }
-    Save-OrimeDescendants $file
+    Write-OrimeProcesses $file $tree
     # UI shutdown keeps its web server and descendants alive until replying.
     if ((Stop-OrimeProcesses $file -KeepProcessId $ownedProcess.Id) -ne 0) { throw 'Keep server stopped its process tree.' }
     if (@(Read-OrimeProcesses $file).Count -lt 2) { throw 'Kept ownership was lost.' }
@@ -67,7 +102,7 @@ try {
         $mineFile = Get-OrimeSessionFile $directory (Get-OrimeIdentity $mine)
         $otherFile = Get-OrimeSessionFile $directory (Get-OrimeIdentity $independent)
         Register-OrimeProcess $mineFile $mine
-        Register-OrimeProcess $mineFile $engine
+        Register-OrimeEngine $mineFile (Get-OrimeIdentity $mine) $engine
         Register-OrimeProcess $otherFile $independent
         $null = Stop-OrimeSessions $directory -KeepProcessId $PID
         if ($mine.HasExited -or $engine.HasExited -or $independent.HasExited) { throw 'Manual shutdown stopped a managed session.' }

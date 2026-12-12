@@ -1,3 +1,20 @@
+export const supportsEasyCache = (family) => ["moss", "anima"].includes(family);
+
+export function usesEasyCache(prompt) {
+  return Object.values(prompt).some((node) => {
+    if (node.class_type !== "KSampler") return false;
+    const seen = new Set();
+    let link = node.inputs?.model;
+    while (Array.isArray(link) && !seen.has(link[0])) {
+      seen.add(link[0]);
+      const model = prompt[link[0]];
+      if (model?.class_type === "EasyCache") return true;
+      link = model?.inputs?.model;
+    }
+    return false;
+  });
+}
+
 export function augmentRecipe(original, options = {}, family) {
   const graph = structuredClone(original);
   let next =
@@ -40,6 +57,25 @@ export function augmentRecipe(original, options = {}, family) {
         }
       }
     }
+  }
+  if (options.easyCache === true && supportsEasyCache(family)) {
+    // Keep model patches and recipe-specific LoRAs upstream of the cache.
+    const sampler = Object.values(graph).find(
+      (n) => n.class_type === "KSampler",
+    );
+    const model = sampler?.inputs.model;
+    if (!Array.isArray(model) || !graph[model[0]])
+      throw Error("EasyCacheを接続する生成モデルがありません。");
+    sampler.inputs.model = [
+      add("EasyCache", {
+        model,
+        reuse_threshold: 0.2,
+        start_percent: 0.15,
+        end_percent: 0.95,
+        verbose: false,
+      }),
+      0,
+    ];
   }
   const scale = Number(options.scale || 1);
   if (!Number.isFinite(scale) || scale < 1 || scale > 4)
@@ -100,7 +136,8 @@ export function compositeMasked(original, { image, mask, width, height }) {
   const imageId = loader(image),
     maskId = loader(mask);
   for (const node of Object.values(graph)) {
-    if (node.class_type === "Ideogram46Snapback") node.inputs.mask ??= [maskId, 1];
+    if (node.class_type === "Ideogram46Snapback")
+      node.inputs.mask ??= [maskId, 1];
   }
   for (const n of Object.values(graph).filter(
     (n) => n.class_type === "SaveImage",

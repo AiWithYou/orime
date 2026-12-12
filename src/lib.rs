@@ -12,7 +12,7 @@ pub fn next_draft_id() -> String {
     let seq = DRAFT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     format!("{nanos}-{seq}")
 }
-pub fn valid_shutdown_origin(host: &str, origin: Option<&str>) -> bool {
+pub fn valid_control_origin(host: &str, origin: Option<&str>) -> bool {
     origin.is_some() && local_request(host, origin)
 }
 pub fn comfy_path(original: &str) -> String {

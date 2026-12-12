@@ -35,37 +35,6 @@ export function zoomOffset(view, before, after, scroll, pointer) {
   return Math.max(0, Math.min(after - view, fraction * after - pointer));
 }
 
-export class MaskHistory {
-  #past = [];
-  #future = [];
-
-  get canUndo() {
-    return this.#past.length > 0;
-  }
-  get canRedo() {
-    return this.#future.length > 0;
-  }
-
-  push(frame) {
-    this.#future.length = 0;
-    const limit = Math.max(
-      1,
-      Math.min(12, Math.floor((64 * 1024 ** 2) / frame.data.byteLength)),
-    );
-    this.#past.push(frame);
-    if (this.#past.length > limit) this.#past.shift();
-  }
-  undo(current) {
-    if (!this.canUndo) return;
-    this.#future.push(current);
-    return this.#past.pop();
-  }
-  redo(current) {
-    if (!this.canRedo) return;
-    this.#past.push(current);
-    return this.#future.pop();
-  }
-}
 export function shortcutAction(event) {
   if (event.repeat || event.isComposing || event.altKey) return null;
   const key = event.key?.toLowerCase();

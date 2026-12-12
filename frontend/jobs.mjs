@@ -102,8 +102,8 @@ export async function cancelJob(api, post, id) {
   }
 }
 
-export function generationProgress(payload, promptId) {
-  if (!promptId || typeof payload !== "string") return null;
+export function generationProgress(payload, promptId, onCompleted) {
+  if (typeof payload !== "string") return null;
   let event;
   try {
     event = JSON.parse(payload);
@@ -111,7 +111,13 @@ export function generationProgress(payload, promptId) {
     return null;
   }
   const data = event?.data;
-  if (data?.prompt_id !== promptId) return null;
+  if (!data?.prompt_id || (promptId && data.prompt_id !== promptId))
+    return null;
+  if (event.type === "executing" && data.node === null) {
+    onCompleted?.(data.prompt_id);
+    return null;
+  }
+  if (!promptId) return null;
   if (event.type === "executing" && data.node != null) return "生成中…";
   if (
     event.type === "progress" &&
