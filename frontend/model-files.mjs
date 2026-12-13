@@ -80,7 +80,7 @@ export function suggestModelFiles(family, info) {
     for (const name of names) {
       const found = files.includes(name)
         ? name
-        : family === "ideogram-4.6" &&
+        : (family === "ideogram-4.6" || family === "ace-music-v1-flash") &&
           files.find(
             (file) =>
               typeof file === "string" && file.split(/[\\/]/).pop() === name,
@@ -111,6 +111,10 @@ export function suggestModelFiles(family, info) {
       "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
     ]);
   }
+  if (family === "ace-music-v1-flash")
+    choose("checkpoint", "CheckpointLoaderSimple", "ckpt_name", [
+      "ace_music_v1_flash_int8_convrot.safetensors",
+    ]);
   if (family === "sdxl")
     choose("checkpoint", "CheckpointLoaderSimple", "ckpt_name", [
       "sd_xl_base_1.0.safetensors",

@@ -14,11 +14,14 @@ Model weights are not bundled. Use the filenames reported by the connected Comfy
 - **`getRequiredNodes(family, settings = {})`**: Convenience helper that returns the exact deduplicated array of ComfyUI `class_type` names emitted for a specific `buildRecipe(family, settings)` call (useful when a server supports a family's T2I graph but lacks nodes required only for editing/inpainting).
 
 - **`readIdeogramControls(settings)`** validates the editable Ideogram sampler, size, Magic Prompt and Snapback controls for both new and compiled recipes.
+- **`readAudioControls(family, settings)`** validates music and speech inputs before creating or updating the graph.
 
 ## Supported Families and Variants
 
 | Family / Alias | Canonical Variant | Supported Modes | Default Loaders |
 | --- | --- | --- | --- |
+| `ace-music-v1-flash` | `ace-music-v1-flash` | Text and optional lyrics to music | `CheckpointLoaderSimple` |
+| `irodori-tts-v5-small` | `irodori-tts-v5-small` | Japanese text to speech, optional voice and style descriptions | `IrodoriTTSGenerate` |
 | `unlimited-svg`, `unlimited_svg`, `unlimitedsvg` | `unlimited-svg` | Image to SVG | `CLIPLoader` or `UnlimitedSVGLoader` |
 | `ideogram-4.6`, `ideogram4.6`, `ideogram-46`, `ideogram46` | `ideogram-4.6` | `t2i`, `edit`, references | Separate diffusion model, Qwen3-VL-8B and FLUX.2 VAE |
 | `sdxl` | `sdxl` | `t2i`, `img2img`, `inpaint` | `CheckpointLoaderSimple` (+ optional `VAELoader`) |
@@ -111,6 +114,13 @@ Family matching is case-insensitive and trims surrounding whitespace.
 Supply an `image` filename. The converter uses both LoadImage outputs: RGB from slot 0 and the source transparency from slot 1 for white compositing. A separate painted mask, checkpoint, UNet, VAE, LoRA or model patch raises an error. SaveSVGNode writes the SVG with the prefix `svg/orime_unlimited_svg`.
 
 Canvas detects the installed converter from ComfyUI. Backend `nynxz` (preferred) uses CLIPLoader and UnlimitedSVG_ImageToSVG with the default prompt `<image> SVG:`. API callers can override it with a nonempty `prompt`. Its resolution choices are 2048, 1280 and 1024, with optional aspect cropping and automatic SVG closing. Backend `jtydhr88` pairs UnlimitedSVGLoader with UnlimitedSVGImageToSVG. Both accept a clip filename, temperature, token limit (default 30000) and seed. Unsupported backends and invalid numeric settings raise errors. [Model card](https://huggingface.co/baidu/Unlimited-SVG) · [Nynxz](https://github.com/Nynxz/ComfyUI-UnlimitedSVG) · [jtydhr88](https://github.com/jtydhr88/ComfyUI-UnlimitedSVG)
+
+## Audio recipes
+
+Both recipes require a nonblank `prompt` and accept `seed` and `steps`. They write FLAC via `SaveAudioAdvanced`. Canvas image inputs, masks, LoRAs and upscaling do not apply.
+
+- `ace-music-v1-flash` uses `prompt` as the caption, `lyrics` (empty for instrumental), `duration` (1–600 seconds, default 30), and a compatible `checkpoint`. The encoder generates the plan and, by default, an ABC score. Set `useAbc` to false to skip score generation. An explicit ABC input in the node editor takes precedence. The actual duration drives the latent length. The encoder and KSampler share the seed. Sampling uses 15 steps by default, CFG 1, ab3 and simple. [ComfyUI nodes](https://github.com/Comfy-Org/ComfyUI/blob/6fe8a34635f29664a0e2b12cc135c4426fe24dda/comfy_extras/nodes_ace.py) · [Official workflow](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/audio_ace_music_flash.json)
+- `irodori-tts-v5-small` selects the standard `Irodori-TTS-v5-Small` model explicitly. It uses `prompt` for the text, optional `voice` and `style` captions, 40 steps by default and `seconds` from 0 (automatic) to 60. `allowDownload` defaults to false. When enabled the extension fetches missing files. [Node installation and inputs](https://github.com/hybskgks28275/ComfyUI-IrodoriTTS) · [Model](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)
 
 ## Error Behavior
 

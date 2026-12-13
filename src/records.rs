@@ -135,6 +135,7 @@ fn job_summary(mut record: Value) -> Value {
                 | "family"
                 | "prompt"
                 | "images"
+                | "audio"
                 | "hasGraph"
                 | "error"
                 | "cancelRequested"

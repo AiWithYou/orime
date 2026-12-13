@@ -45,6 +45,13 @@ export function validatePrompt(prompt, info) {
       if (inputs[key]?.[1]?.image_upload) continue;
       const choices = inputChoices(info, node.class_type, key);
       if (
+        node.class_type === "IrodoriTTSGenerate" &&
+        key === "model_name" &&
+        value === "Irodori-TTS-v5-Small" &&
+        !choices.includes(value)
+      )
+        throw Error("ComfyUI-IrodoriTTS を v5 対応版に更新してください。");
+      if (
         choices.length > 0 &&
         !Array.isArray(value) &&
         !choices.includes(value)
@@ -190,6 +197,22 @@ export function recipeBindings(prompt) {
     auto_close_svg: "autoCloseSvg",
     crop_to_aspect: "cropToAspect",
   };
+  const audioKeys = {
+    TextEncodeAceMusicFlash: {
+      caption: "prompt",
+      lyrics: "lyrics",
+      duration: "duration",
+      use_abc: "useAbc",
+    },
+    IrodoriTTSGenerate: {
+      text: "prompt",
+      mode: "speechMode",
+      caption: "voice",
+      style_caption: "style",
+      seconds: "seconds",
+      allow_download: "allowDownload",
+    },
+  };
   for (const [id, n] of Object.entries(prompt))
     for (const [input, value] of Object.entries(n.inputs)) {
       let key = keys[input];
@@ -214,9 +237,10 @@ export function recipeBindings(prompt) {
       if (input === "text" || input === "prompt")
         key =
           id === positive ? "prompt" : id === negative ? "negative" : undefined;
+      key = audioKeys[n.class_type]?.[input] ?? key;
       if (key && !Array.isArray(value)) {
         const binding = { key, nodeId: id, type: n.class_type, input };
-        if (["prompt", "negative"].includes(key))
+        if (sampler && ["prompt", "negative"].includes(key))
           binding.role = {
             nodeId: samplerEntry[0],
             type: "KSampler",
@@ -252,6 +276,21 @@ export function inspectBindings(prompt, bindings) {
       continue;
     }
     const v = n.inputs[b.input];
+    if (
+      b.key === "useAbc" &&
+      (Array.isArray(n.inputs.abc) || n.inputs.abc?.trim())
+    ) {
+      blocked.useAbc = "ノード画面で楽譜が指定されています";
+      continue;
+    }
+    if (
+      b.type === "IrodoriTTSGenerate" &&
+      b.key === "voice" &&
+      !["text", "text_caption"].includes(n.inputs.mode)
+    ) {
+      blocked.voice = "声の指定はノード画面で編集してください";
+      continue;
+    }
     if (Array.isArray(v)) {
       blocked[b.key] = "ノードから制御中";
       continue;

@@ -17,8 +17,10 @@ import {
   History,
   Layers,
   SlidersHorizontal,
+  Headphones,
 } from "lucide-react";
 import Canvas from "./Canvas.jsx";
+import { AudioControls, AudioEditor, AudioPlayer } from "./Audio.jsx";
 import {
   api,
   post,
@@ -91,7 +93,11 @@ const families = [
   ["minimax-h3", "MiniMax H3 / P-H3"],
   ["unlimited-svg", "Unlimited-SVG (SVG変換)"],
   ["moss", "MOSS Image"],
+  ["ace-music-v1-flash", "ACE Music V1 Flash"],
+  ["irodori-tts-v5-small", "Irodori-TTS-v5-Small"],
 ];
+const isAudioFamily = (id) =>
+  id === "ace-music-v1-flash" || id === "irodori-tts-v5-small";
 const initial = {
   temperature: 0,
   maxTokens: 30000,
@@ -117,7 +123,7 @@ const statusTone = (status) =>
     : ["生成中", "待機中", "停止要求中"].includes(status)
       ? "running"
       : status === "失敗"
-        ? "error"
+        ? "failed"
         : "muted";
 function Field({
   name,
@@ -181,6 +187,7 @@ function ReferenceThumbnail({ reference, number, locked, onRemove }) {
 function App({ onShutdown } = {}) {
   const [preview, setPreview] = useState(null);
   const [resultJob, setResultJob] = useState(null);
+  const [audioFile, setAudioFile] = useState(null);
   const [historyHidden, setHistoryHidden] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [controlSearch, setControlSearch] = useState("");
@@ -241,6 +248,8 @@ function App({ onShutdown } = {}) {
   const autoSize = ideogram && !!source && settings.autoSize !== false;
   const fixedSize = autoSize || (!!source && family === "sdxl");
   const svgRecipe = family === "unlimited-svg" && !custom;
+  const audioRecipe = isAudioFamily(family) && !custom;
+  const music = audioRecipe && family === "ace-music-v1-flash";
   const cacheOption = !custom && supportsEasyCache(family);
   const compiledPrompt = topologyLocked ? workflow.current.prompt : null;
   const cacheEnabled = useMemo(
@@ -305,6 +314,15 @@ function App({ onShutdown } = {}) {
   const update = (key, value) => {
     if (key === "width" || key === "height") setResultJob(null);
     changed.current.add(key);
+    if (key === "voice") {
+      changed.current.add("speechMode");
+      setSettings((s) => ({
+        ...s,
+        voice: value,
+        speechMode: value.trim() ? "text_caption" : "text",
+      }));
+      return;
+    }
     setSettings((s) => ({ ...s, [key]: value }));
   };
   useEffect(() => {
@@ -412,6 +430,10 @@ function App({ onShutdown } = {}) {
       save,
       adopt,
       preview: setPreview,
+      listen(file) {
+        setShowHistory(false);
+        setAudioFile(file);
+      },
       download: (image) => downloadURL(image.filename, imageURL(image)),
       nodes: () => switchMode("nodes"),
       tools: () => setToolsOpen(true),
@@ -559,13 +581,17 @@ function App({ onShutdown } = {}) {
           completedPrompt.current = null;
           setActiveJob(null);
           setBusy(false);
+          if (active.status === "完了" && active.audio?.length)
+            setAudioFile(
+              active.audio.find((f) => f.type === "output") ?? active.audio[0],
+            );
           if (
             active.status === "完了" &&
             runtime?.managed &&
             preferences.unloadModels
           )
             post("/canvas-api/comfy/release", {}).catch(() =>
-              setError("画像は生成されましたが、モデルの解放に失敗しました。"),
+              setError("生成は完了しましたが、モデルの解放に失敗しました。"),
             );
           setMessage(
             active.status === "完了"
@@ -613,6 +639,7 @@ function App({ onShutdown } = {}) {
   }
   function clearBindings() {
     setResultJob(null);
+    setAudioFile(null);
     bindings.current = [];
     imageBindings.current = [];
     changed.current.clear();
@@ -852,6 +879,7 @@ function App({ onShutdown } = {}) {
       setFamily(value);
       setReferences([]);
       setScaleMp(1);
+      if (isAudioFamily(value)) newSource(null);
       if (value === "unlimited-svg") {
         setMaskSource(null);
         canvas.current?.clearMask?.();
@@ -866,7 +894,10 @@ function App({ onShutdown } = {}) {
       setSettings((s) => {
         const next = {
           ...initial,
-          prompt: value === "unlimited-svg" ? "" : s.prompt,
+          prompt:
+            value === "unlimited-svg" || isAudioFamily(value) || audioRecipe
+              ? ""
+              : s.prompt,
           negative: c.supportsNegativePrompt ? s.negative : "",
           ...c.defaults,
           checkpoint: "",
@@ -883,7 +914,9 @@ function App({ onShutdown } = {}) {
           }),
           ...picks,
         };
-        return source ? imageEditSettings(next, c.defaults) : next;
+        return source && !isAudioFamily(value)
+          ? imageEditSettings(next, c.defaults)
+          : next;
       });
       setExtras({ loras: [], scale: 1, upscaler: "" });
       return true;
@@ -900,6 +933,11 @@ function App({ onShutdown } = {}) {
       throw Error("SVGに変換する画像を読み込んでください。");
     if (dirty.current && svgRecipe && !svgBackend)
       throw Error("ComfyUI-UnlimitedSVGの変換ノードとSaveSVGNodeが必要です。");
+    if (audioRecipe && !dirty.current) {
+      const url = "/canvas-api/recipes.mjs";
+      const { readAudioControls } = await import(/* @vite-ignore */ url);
+      readAudioControls(family, settings);
+    }
     if (dirty.current && cacheOption && extras.easyCache && cacheUnavailable)
       throw Error(
         "ComfyUIにEasyCacheがありません。設定で「生成を高速化」をオフにしてください。",
@@ -993,9 +1031,10 @@ function App({ onShutdown } = {}) {
         family,
         svgRecipe ? { ...s, backend: svgBackend } : s,
       );
-      let prompt = svgRecipe
-        ? basePrompt
-        : augmentRecipe(basePrompt, extras, family);
+      let prompt =
+        svgRecipe || audioRecipe
+          ? basePrompt
+          : augmentRecipe(basePrompt, extras, family);
       if (maskFile)
         prompt = compositeMasked(prompt, {
           image: s.image,
@@ -1251,7 +1290,9 @@ function App({ onShutdown } = {}) {
     }
   }
   async function adopt(image) {
-    await startEdit(await fetchImageData(image));
+    const data = await fetchImageData(image);
+    if (audioRecipe && !(await selectFamily("sdxl"))) return;
+    await startEdit(data);
   }
   async function startEdit(data) {
     if (
@@ -1313,6 +1354,35 @@ function App({ onShutdown } = {}) {
     setScaleMp(mp);
     applyPreset(closest);
   }
+  const seedControl = (
+    <label className="field-row">
+      シード値
+      <div className="seed">
+        <input
+          aria-label="シード値"
+          disabled={!!blocked.seed}
+          type="number"
+          min="0"
+          value={settings.seed}
+          onChange={(e) => update("seed", +e.target.value)}
+        />
+        <button
+          disabled={!!blocked.seed}
+          title="シードをランダムにする"
+          onClick={() => update("seed", Math.floor(Math.random() * 2 ** 32))}
+        >
+          <Dices size={19} />
+        </button>
+      </div>
+    </label>
+  );
+  const player = audioFile && mode === "canvas" && (
+    <AudioPlayer
+      key={imageURL(audioFile)}
+      file={audioFile}
+      onClose={() => setAudioFile(null)}
+    />
+  );
   const selections = [
     ["checkpoint", "チェックポイント", "CheckpointLoaderSimple", "ckpt_name"],
     ["unet", "生成モデル", "UNETLoader", "unet_name"],
@@ -1412,15 +1482,17 @@ function App({ onShutdown } = {}) {
           </button>
         </div>
         <div className="header-actions">
-          <button
-            aria-label="画像ツール"
-            title="画像ツール"
-            disabled={!canRun || mode !== "canvas"}
-            onClick={() => request("tools")}
-          >
-            <SlidersHorizontal size={18} />
-            画像ツール
-          </button>
+          {!audioRecipe && (
+            <button
+              aria-label="画像ツール"
+              title="画像ツール"
+              disabled={!canRun || mode !== "canvas"}
+              onClick={() => request("tools")}
+            >
+              <SlidersHorizontal size={18} />
+              画像ツール
+            </button>
+          )}
           <button
             disabled={busy}
             onClick={() => request("save", null, archiveNeeds)}
@@ -1470,25 +1542,27 @@ function App({ onShutdown } = {}) {
                     ))}
                   </select>
                 </label>
-                <button
-                  className="model-summary"
-                  onClick={() => setDialog(true)}
-                  title={
-                    settings.checkpoint ||
-                    settings.unet ||
-                    settings.clip ||
-                    "モデルファイルを選択"
-                  }
-                >
-                  <Layers size={15} />
-                  <span>
-                    {settings.checkpoint ||
+                {(!audioRecipe || music) && (
+                  <button
+                    className="model-summary"
+                    onClick={() => setDialog(true)}
+                    title={
+                      settings.checkpoint ||
                       settings.unet ||
                       settings.clip ||
-                      "モデルファイルを選択"}
-                  </span>
-                  <Settings size={14} />
-                </button>
+                      "モデルファイルを選択"
+                    }
+                  >
+                    <Layers size={15} />
+                    <span>
+                      {settings.checkpoint ||
+                        settings.unet ||
+                        settings.clip ||
+                        "モデルファイルを選択"}
+                    </span>
+                    <Settings size={14} />
+                  </button>
+                )}
               </>
             )}
             {workflow.current && (
@@ -1619,7 +1693,17 @@ function App({ onShutdown } = {}) {
                 )}
               </fieldset>
             )}
-            {!custom && !svgRecipe && (
+            {audioRecipe && (
+              <AudioControls
+                music={music}
+                settings={settings}
+                blocked={blocked}
+                update={update}
+                info={connected && catalogReady ? info : null}
+                seed={seedControl}
+              />
+            )}
+            {!custom && !svgRecipe && !audioRecipe && (
               <fieldset>
                 <label className="prompt-field">
                   プロンプト
@@ -1758,28 +1842,7 @@ function App({ onShutdown } = {}) {
                     />
                   )}
                 </div>
-                <label className="field-row">
-                  シード値
-                  <div className="seed">
-                    <input
-                      aria-label="シード値"
-                      disabled={!!blocked.seed}
-                      type="number"
-                      min="0"
-                      value={settings.seed}
-                      onChange={(e) => update("seed", +e.target.value)}
-                    />
-                    <button
-                      disabled={!!blocked.seed}
-                      title="シードをランダムにする"
-                      onClick={() =>
-                        update("seed", Math.floor(Math.random() * 2 ** 32))
-                      }
-                    >
-                      <Dices size={19} />
-                    </button>
-                  </div>
-                </label>
+                {seedControl}
                 {source && family === "sdxl" && (
                   <Field
                     disabled={!!blocked.denoise || custom}
@@ -2081,39 +2144,51 @@ function App({ onShutdown } = {}) {
             )}
           </div>
         </aside>
-        <Canvas
-          ref={canvas}
-          frameSize={
-            custom || svgRecipe ? null : [settings.width, settings.height]
-          }
-          result={result}
-          onPreview={() => setPreview(result.key)}
-          onAdopt={() => adopt(result.image).catch(fail)}
-          onDismissResult={() => setResultJob(null)}
-          maskEnabled={!svgRecipe}
-          maskHistoryMiB={preferences?.maskHistoryMiB}
-          pasteActive={
-            mode === "canvas" &&
-            !waiting &&
-            !dialog &&
-            !toolsOpen &&
-            !preview &&
-            !showHistory
-          }
-          source={source}
-          maskSource={maskSource}
-          onDimensions={setSourceSize}
-          onSource={newSource}
-          onOpenFile={openFile}
-          onRemove={() => request("remove", null, archiveNeeds)}
-          onError={fail}
-          tool={tool}
-          setTool={setTool}
-          brush={brush}
-          setBrush={setBrush}
-          compare={compare}
-          setCompare={setCompare}
-        />
+        {audioRecipe ? (
+          <AudioEditor
+            music={music}
+            settings={settings}
+            blocked={blocked}
+            update={update}
+          >
+            {player}
+          </AudioEditor>
+        ) : (
+          <Canvas
+            ref={canvas}
+            frameSize={
+              custom || svgRecipe ? null : [settings.width, settings.height]
+            }
+            result={result}
+            onPreview={() => setPreview(result.key)}
+            onAdopt={() => adopt(result.image).catch(fail)}
+            onDismissResult={() => setResultJob(null)}
+            maskEnabled={!svgRecipe}
+            maskHistoryMiB={preferences?.maskHistoryMiB}
+            pasteActive={
+              mode === "canvas" &&
+              !waiting &&
+              !dialog &&
+              !toolsOpen &&
+              !preview &&
+              !showHistory
+            }
+            source={source}
+            maskSource={maskSource}
+            onDimensions={setSourceSize}
+            onSource={newSource}
+            onOpenFile={openFile}
+            onRemove={() => request("remove", null, archiveNeeds)}
+            onError={fail}
+            tool={tool}
+            setTool={setTool}
+            brush={brush}
+            setBrush={setBrush}
+            compare={compare}
+            setCompare={setCompare}
+          />
+        )}
+        {!audioRecipe && player}
         <aside
           id="history"
           className={"history " + (showHistory ? "mobile-open" : "")}
@@ -2147,6 +2222,34 @@ function App({ onShutdown } = {}) {
                   停止
                 </button>
               )}
+              {job.audio?.map((file, i) => (
+                <div className="result-actions" key={i}>
+                  <button
+                    title={file.filename}
+                    onClick={() => request("listen", file, "engine")}
+                    aria-current={
+                      audioFile && imageURL(audioFile) === imageURL(file)
+                        ? "true"
+                        : undefined
+                    }
+                  >
+                    <Headphones size={14} />
+                    試聴{job.audio.length > 1 ? ` ${i + 1}` : ""}
+                  </button>
+                  <a
+                    title="音声を保存"
+                    href={imageURL(file)}
+                    download={file.filename}
+                    onClick={(e) => {
+                      if (connected) return;
+                      e.preventDefault();
+                      request("download", file, "engine");
+                    }}
+                  >
+                    <Download size={15} />
+                  </a>
+                </div>
+              ))}
               {job.images.map(({ image, key, url, svg }) => (
                 <div key={key}>
                   <button
@@ -2293,17 +2396,19 @@ function App({ onShutdown } = {}) {
             <fieldset disabled={!!workflow.current && !dirty.current}>
               {selections
                 .filter(([key]) =>
-                  key === "magicPromptLora"
-                    ? ideogram
-                    : svgRecipe
-                      ? key === "clip"
-                      : key === "modelPatch"
-                        ? family === "anima"
-                        : key === "lora"
-                          ? family === "moss"
-                          : family === "sdxl"
-                            ? key === "checkpoint"
-                            : key !== "checkpoint",
+                  audioRecipe
+                    ? music && key === "checkpoint"
+                    : key === "magicPromptLora"
+                      ? ideogram
+                      : svgRecipe
+                        ? key === "clip"
+                        : key === "modelPatch"
+                          ? family === "anima"
+                          : key === "lora"
+                            ? family === "moss"
+                            : family === "sdxl"
+                              ? key === "checkpoint"
+                              : key !== "checkpoint",
                 )
                 .map(([key, label, type, input]) => (
                   <label key={key}>
@@ -2331,7 +2436,7 @@ function App({ onShutdown } = {}) {
                 </p>
               )}
             </fieldset>
-            {!svgRecipe && (
+            {!svgRecipe && !audioRecipe && (
               <details>
                 <summary>追加LoRA・拡大</summary>
                 <p>
@@ -2464,27 +2569,29 @@ function App({ onShutdown } = {}) {
                 </label>
               )}
             </PerformanceSettings>
-            <details>
-              <summary>画像ツールのテンプレート</summary>
-              <p>
-                現在の画像から作成し、ノード画面で調整できます。元の作業は下書きに保存します。
-              </p>
-              <div className="dialog-actions">
-                <button
-                  disabled={!source || !canRun}
-                  onClick={() => request("template", "tools")}
-                >
-                  切り抜き・2倍超解像
-                </button>
-                <button
-                  disabled={!source || !canRun}
-                  onClick={() => request("template", "canny")}
-                >
-                  SDXL・輪郭指定
-                </button>
-              </div>
-              {!source && <p>先にキャンバスへ画像を読み込んでください。</p>}
-            </details>
+            {!audioRecipe && (
+              <details>
+                <summary>画像ツールのテンプレート</summary>
+                <p>
+                  現在の画像から作成し、ノード画面で調整できます。元の作業は下書きに保存します。
+                </p>
+                <div className="dialog-actions">
+                  <button
+                    disabled={!source || !canRun}
+                    onClick={() => request("template", "tools")}
+                  >
+                    切り抜き・2倍超解像
+                  </button>
+                  <button
+                    disabled={!source || !canRun}
+                    onClick={() => request("template", "canny")}
+                  >
+                    SDXL・輪郭指定
+                  </button>
+                </div>
+                {!source && <p>先にキャンバスへ画像を読み込んでください。</p>}
+              </details>
+            )}
             {drafts.length > 0 && (
               <details>
                 <summary>保存した下書き</summary>

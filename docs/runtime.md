@@ -45,6 +45,10 @@ Local requests reject Host values containing a password, a non-root path, a quer
 
 Canvas displays a live scaled brush cursor ring, supports Ctrl+wheel zoom (clamped to 25%–400%), highlights drag-and-drop targets, shows the active image resolution, and offers an undoable clear-mask action. Settings and Image Tools modals close on Escape or backdrop click, and history displays status badges with an explicit empty state.
 
+## Audio
+
+Music and speech use the same ComfyUI queue, workflow editor, cancellation and draft storage as image recipes. Switching from image editing to audio archives the source and mask before clearing the image input. The job list and detail records keep ComfyUI `audio` references separately from `images`. The player uses the local `/view` proxy, including range requests. Files remain in ComfyUI storage. The Irodori download switch covers the speech model, tokenizer and codec. An optional SilentCipher installation manages its own watermark weights.
+
 ## Image to SVG
 
 Paste an image with Ctrl+V on the canvas or choose “SVGに変換” on a raster result. Generate with Unlimited-SVG to convert the entire input, including source transparency. Brush controls are hidden for this whole-image operation. This recipe bypasses painted-mask compositing, LoRAs and output scaling. Numeric COMBO widgets retain their numeric values when edited in Canvas.

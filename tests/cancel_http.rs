@@ -43,7 +43,13 @@ async fn acknowledged_cancel_survives_reload_and_execution_history_wins() {
         )
         .route(
             "/history/done",
-            get(|| async { Json(json!({"done":{"status":{"completed":true}, "outputs":{}}})) }),
+            get(|| async {
+                Json(json!({"done":{"status":{"completed":true}, "outputs":{
+                    "1":{"audio":[{"type":"output","subfolder":"audio","filename":"song.flac"},
+                                  {"type":"input","filename":"source.wav"}]},
+                    "2":{"images":[{"type":"output","filename":"cover.png"}]}
+                }}}))
+            }),
         );
     let task = tokio::spawn(async move { axum::serve(backend, mock).await.unwrap() });
     let port_reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -111,5 +117,20 @@ async fn acknowledged_cancel_survives_reload_and_execution_history_wins() {
     assert_eq!(status("queued"), "停止");
     assert_eq!(status("unknown"), "未確認");
     assert_eq!(status("done"), "完了");
+    let done = records.iter().find(|r| r["id"] == "done").unwrap();
+    assert_eq!(
+        done["audio"],
+        json!([{"type":"output","subfolder":"audio","filename":"song.flac"}])
+    );
+    assert_eq!(done["images"][0]["filename"], "cover.png");
+    let detail: Value = client
+        .get(format!("{url}/canvas-api/jobs/done"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["audio"], done["audio"]);
     task.abort();
 }

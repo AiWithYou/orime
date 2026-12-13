@@ -23,13 +23,15 @@ export function reconcileJob(job, history, queue) {
         : h.status?.completed
           ? "完了"
           : "生成中";
-    const images = Object.values(h.outputs || {})
-      .flatMap((o) => o.images || [])
-      .filter((i) => ["output", "temp"].includes(i.type));
+    const files = (kind) =>
+      Object.values(h.outputs || {})
+        .flatMap((o) => o[kind] || [])
+        .filter((i) => ["output", "temp"].includes(i.type));
     return {
       ...job,
       status,
-      images,
+      images: files("images"),
+      audio: files("audio"),
       error: executionError(h.status),
       missingChecks: 0,
     };

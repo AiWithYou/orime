@@ -960,7 +960,109 @@ function buildIdeogramPrompt({ capabilities: { defaults } }, { raw, promptText, 
   return graph.prompt;
 }
 
+const audioCapabilities = {
+  modes: { textToAudio: true },
+  supportsNegativePrompt: false,
+  supportsImageInput: false,
+  supportsMask: false,
+};
+
+const ACE_MUSIC = {
+  capabilities: {
+    ...audioCapabilities,
+    canonical: 'ace-music-v1-flash',
+    loaderKind: 'checkpoint',
+    defaults: {
+      checkpoint: 'ace_music_v1_flash_int8_convrot.safetensors',
+      lyrics: '', duration: 30, steps: 15, useAbc: true,
+    },
+    limitations: ['The song can finish before the requested duration.'],
+  },
+  requiredNodes: [
+    'CheckpointLoaderSimple', 'TextEncodeAceMusicFlash', 'EmptyAceMusicFlashLatentAudio',
+    'ConditioningZeroOut', 'KSampler', 'VAEDecodeAudio', 'SaveAudioAdvanced',
+  ],
+  build: buildAudioPrompt,
+};
+
+const IRODORI = {
+  capabilities: {
+    ...audioCapabilities,
+    canonical: 'irodori-tts-v5-small',
+    loaderKind: 'IrodoriTTSGenerate',
+    defaults: { voice: '', style: '', seconds: 0, steps: 40, allowDownload: false },
+    limitations: ['Requires ComfyUI-IrodoriTTS with v5 support.'],
+  },
+  requiredNodes: ['IrodoriTTSGenerate', 'SaveAudioAdvanced'],
+  build: buildAudioPrompt,
+};
+
+export function readAudioControls(family, raw) {
+  const spec = resolveSpec(family);
+  if (!spec.capabilities.modes.textToAudio) throw Error('Expected an audio recipe');
+  const music = spec === ACE_MUSIC;
+  const { defaults } = spec.capabilities;
+  const text = readPromptString(raw.prompt, 'prompt');
+  if (!text.trim()) throw Error(music ? '曲のイメージを入力してください。' : '読み上げる文章を入力してください。');
+  const seed = readInteger(raw.seed, 'seed', { min: 0, max: Number.MAX_SAFE_INTEGER, defaultValue: 0 });
+  const steps = readInteger(raw.steps, 'steps', { min: 1, max: 200, defaultValue: defaults.steps });
+  const toggle = music ? 'useAbc' : 'allowDownload';
+  if (raw[toggle] !== undefined && typeof raw[toggle] !== 'boolean')
+    throw Error(`${toggle} must be a boolean`);
+  if (music) return {
+    seed, steps, caption: text, lyrics: readPromptString(raw.lyrics, 'lyrics'),
+    duration: readNumber(raw.duration, 'duration', { min: 1, max: 600, defaultValue: defaults.duration }),
+    use_abc: raw.useAbc ?? defaults.useAbc,
+  };
+  const caption = readPromptString(raw.voice, 'voice');
+  return {
+    text, seed, steps, caption, mode: caption.trim() ? 'text_caption' : 'text',
+    style_caption: readPromptString(raw.style, 'style'),
+    seconds: readNumber(raw.seconds, 'seconds', { min: 0, max: 60, defaultValue: defaults.seconds }),
+    allow_download: raw.allowDownload ?? defaults.allowDownload,
+  };
+}
+
+function buildAudioPrompt(spec, parsed) {
+  for (const key of ['unet', 'clip', 'vae', 'lora', 'modelPatch']) {
+    if (parsed[key]) throw Error(`Audio recipes do not support ${key}`);
+  }
+  const music = spec === ACE_MUSIC;
+  if (!music && parsed.checkpoint) throw Error('Irodori uses its own model loader');
+  const controls = readAudioControls(spec.capabilities.canonical, parsed.raw);
+  const graph = createGraph();
+  let audio;
+  if (music) {
+    const { steps, ...encoding } = controls;
+    const loader = graph.add('CheckpointLoaderSimple', {
+      ckpt_name: parsed.checkpoint ?? spec.capabilities.defaults.checkpoint,
+    });
+    const encoder = graph.add('TextEncodeAceMusicFlash', {
+      clip: [loader, 1], ...encoding, plan_mode: 'generate',
+    });
+    const latent = graph.add('EmptyAceMusicFlashLatentAudio', { seconds: [encoder, 1], batch_size: 1 });
+    const zero = graph.add('ConditioningZeroOut', { conditioning: [encoder, 0] });
+    const sampler = graph.add('KSampler', {
+      model: [loader, 0], positive: [encoder, 0], negative: [zero, 0], latent_image: [latent, 0],
+      seed: encoding.seed, steps, cfg: 1, sampler_name: 'ab3', scheduler: 'simple', denoise: 1,
+    });
+    audio = graph.add('VAEDecodeAudio', { samples: [sampler, 0], vae: [loader, 2] });
+  } else {
+    audio = graph.add('IrodoriTTSGenerate', {
+      model_name: 'Irodori-TTS-v5-Small', ...controls,
+      cfg_text: 3, cfg_reference: 5, cfg_caption: 3, duration_scale: 1,
+      device: 'auto', precision: 'fp32', codec_device: 'cpu', unload_after_generate: true,
+    });
+  }
+  graph.add('SaveAudioAdvanced', {
+    audio: [audio, 0], format: 'flac', filename_prefix: music ? 'audio/orime_ace' : 'audio/orime_irodori',
+  });
+  return graph.prompt;
+}
+
 const FAMILY_SPECS = {
+  'ace-music-v1-flash': ACE_MUSIC,
+  'irodori-tts-v5-small': IRODORI,
   'ideogram-4.6': IDEOGRAM_SPEC,
   'ideogram4.6': IDEOGRAM_SPEC,
   'ideogram-46': IDEOGRAM_SPEC,
@@ -1014,7 +1116,7 @@ function parseSettings(spec, settings) {
 
   const caps = spec.capabilities;
   if (!caps.supportsImageInput && image !== undefined) {
-    throw new Error(`Image input/editing is not supported for ${caps.canonical} (t2i only)`);
+    throw new Error(`Image input/editing is not supported for ${caps.canonical}`);
   }
   if (!caps.supportsMask && mask.active) {
     throw new Error(`Mask inpainting is not supported for ${caps.canonical}`);

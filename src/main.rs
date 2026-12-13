@@ -266,15 +266,17 @@ async fn persist_history(value: &serde_json::Value) {
                 && let Ok(mut record) = serde_json::from_slice::<serde_json::Value>(&bytes)
             {
                 record["status"] = serde_json::json!(orime::history_status(history));
-                let images: Vec<_> = history["outputs"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|o| o.values())
-                    .flat_map(|o| o["images"].as_array().into_iter().flatten())
-                    .filter(|i| i["type"] == "output" || i["type"] == "temp")
-                    .cloned()
-                    .collect();
-                record["images"] = serde_json::json!(images);
+                for kind in ["images", "audio"] {
+                    let files = history["outputs"]
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|o| o.values())
+                        .flat_map(|o| o[kind].as_array().into_iter().flatten())
+                        .filter(|i| i["type"] == "output" || i["type"] == "temp")
+                        .cloned()
+                        .collect();
+                    record[kind] = serde_json::Value::Array(files);
+                }
                 record["execution_status"] = history["status"].clone();
                 let _ = atomic_write(&path, &serde_json::to_vec(&record).unwrap()).await;
             }

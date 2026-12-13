@@ -72,6 +72,7 @@ async function createAppHarness({
     'react-dom/client': { createRoot: () => ({ render() {} }) },
     'lucide-react': {},
     './Canvas.jsx': () => null,
+    './Audio.jsx': { AudioControls: 'AudioControls', AudioEditor: 'AudioEditor', AudioPlayer: 'AudioPlayer' },
     './ImageTools.jsx': () => null,
     './ResultPreview.jsx': () => null,
     './ShutdownButton.jsx': () => null,
@@ -206,6 +207,55 @@ function attachBuiltRecipe(harness, bridge) {
   app.refs.dirty.current = false;
   return harness.render();
 }
+
+test('audio recipes archive the image and patch speech mode and both music seeds without rebuilding', async () => {
+  const h = await createAppHarness();
+  const bridge = createFixtureBridge();
+  let app = h.render();
+  app.refs.bridge.current = bridge;
+  app.setters.setSource('fixture.png');
+  app.refs.canvas.current.hasMask = () => true;
+  app = h.render();
+  await app.selectFamily('irodori-tts-v5-small');
+  app = h.render();
+  assert.equal(app.values.family, 'irodori-tts-v5-small');
+  assert.equal(app.values.source, null);
+  assert.ok(h.posts[0][1].canvasImage);
+  assert.ok(h.posts[0][1].canvasMask);
+  const info = Object.fromEntries(['irodori-tts-v5-small', 'ace-music-v1-flash'].flatMap(
+    key => recipeModule.requiredNodes[key].map(type => [type, {input: {}}])));
+  info.IrodoriTTSGenerate.input.optional = {model_name: ['COMBO', {options: ['Irodori-TTS-v5-Small']}]};
+  app.setters.setInfo(info);
+  app.update('prompt', 'おはよう。');
+  const first = await h.render().sync();
+  const speech = snap => Object.values(snap.prompt).find(n => n.class_type === 'IrodoriTTSGenerate').inputs;
+  assert.equal(speech(first).mode, 'text');
+  h.render().update('voice', '低い声');
+  const voiced = await h.render().sync();
+  assert.equal(first.graphId, voiced.graphId);
+  assert.equal(speech(voiced).mode, 'text_caption');
+  assert.equal(speech(voiced).caption, '低い声');
+  h.render().update('voice', '');
+  assert.equal(speech(await h.render().sync()).mode, 'text');
+  h.render().update('prompt', ' ');
+  await assert.rejects(h.render().sync(), /文章/);
+  h.render().update('prompt', 'おはよう。');
+  await h.render().selectFamily('ace-music-v1-flash');
+  app = h.render();
+  assert.equal(app.values.settings.prompt, '');
+  app.update('prompt', 'pop');
+  const music = await h.render().sync();
+  app = h.render();
+  app.update('seed', 987);
+  app.update('useAbc', false);
+  app.update('lyrics', '春が来た');
+  const next = await h.render().sync();
+  assert.equal(next.graphId, music.graphId);
+  assert.deepEqual(Object.values(next.prompt).flatMap(n => n.inputs.seed ?? []), [987, 987]);
+  assert.equal(Object.values(next.prompt).find(n => n.class_type === 'TextEncodeAceMusicFlash').inputs.use_abc, false);
+  assert.equal(Object.values(next.prompt).find(n => n.class_type === 'TextEncodeAceMusicFlash').inputs.lyrics, '春が来た');
+  assert.equal(h.uploads.length, 2);
+});
 
 test('an unchanged submission still rejects a switch to another graph', async () => {
   const h = await createAppHarness();
@@ -755,6 +805,29 @@ test("only the current text generation appears on the stage and never becomes an
   assert.equal(canvas().result, null);
   assert.equal(canvas().source, "original.png");
   assert.equal(canvas().maskSource, "mask.png");
+});
+
+test("history plays audio without changing the image, and failed jobs keep an inline badge", async () => {
+  const h = await createAppHarness();
+  const app = h.render();
+  const audio = { filename: "sample.flac", subfolder: "audio", type: "output" };
+  app.setters.setConnected(true);
+  app.setters.setSource("editing.png");
+  app.setters.setJobs([
+    { id: "song", status: "完了", audio: [audio] },
+    { id: "failed", status: "失敗", error: "Node failed" },
+  ]);
+  const all = () => elements(h.render().tree);
+  assert.equal(all().find(n => n.props?.title === "音声を保存").props.download, audio.filename);
+  assert.equal(all().filter(n => n.props?.title === "生成結果を拡大").length, 0);
+  all().find(n => n.props?.title === audio.filename).props.onClick();
+  const player = all().find(n => n.type === "AudioPlayer");
+  assert.equal(player.props.file.filename, audio.filename);
+  player.props.onClose();
+  assert.ok(!all().some(n => n.type === "AudioPlayer"));
+  assert.equal(h.render().values.source, "editing.png");
+  const badge = all().find(n => n.type === "em" && visibleText(n) === "失敗");
+  assert.doesNotMatch(badge.props.className, /\berror\b/, "the alert overlay class must not cover job details");
 });
 
 test("offline history skips image transfers and opens a requested preview without loading nodes", async (t) => {
