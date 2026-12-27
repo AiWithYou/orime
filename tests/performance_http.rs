@@ -350,7 +350,7 @@ async fn native_release_requires_session_listener_lock_and_both_queues_idle() {
         probe.lock().unwrap().queue = queue;
         assert_eq!(release().await, 200);
         assert_eq!(
-            probe.lock().unwrap().calls.drain(..).collect::<Vec<_>>(),
+            std::mem::take(&mut probe.lock().unwrap().calls),
             [json!("queue")]
         );
     }
