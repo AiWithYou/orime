@@ -51,15 +51,27 @@ async function createAppHarness({
   });
 
   const states = [], refs = [], effects = [], downloads = [], posts = [], uploads = [], timers = [];
-  let stateIndex = 0, refIndex = 0, effectIndex = 0;
+  const memos = [], setters = [], dependencies = [];
+  let stateIndex = 0, refIndex = 0, effectIndex = 0, memoIndex = 0;
   const react = {
-    createElement: (type, props, ...children) => ({ type, props, children }),
-    useMemo: (factory) => factory(),
-    useEffect: (effect) => { effects[effectIndex++] = effect; },
+    memo: (component) => ({ component }),
+    createElement: (type, props, ...children) =>
+      type?.component ? type.component(props) : { type, props, children },
+    useMemo(factory, deps) {
+      const i = memoIndex++;
+      if (!deps || !memos[i] || !deps.every((v, j) => Object.is(v, memos[i].deps[j])))
+        memos[i] = { value: factory(), deps };
+      return memos[i].value;
+    },
+    useLayoutEffect: (effect) => effect(),
+    useEffect(effect, deps) {
+      dependencies[effectIndex] = deps;
+      effects[effectIndex++] = effect;
+    },
     useState(initial) {
       const i = stateIndex++;
       if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial;
-      return [states[i], (value) => {
+      return [states[i], setters[i] ??= (value) => {
         states[i] = typeof value === 'function' ? value(states[i]) : value;
       }];
     },
@@ -107,7 +119,9 @@ async function createAppHarness({
       assert.ok(name in modules, `Unexpected dependency: ${name}`);
       return modules[name];
     },
-    console, WebSocket: socket, window: {location: {href:"http://localhost:8199"}},
+    console, WebSocket: socket,
+    window: Object.assign(new EventTarget(), {location: {href:"http://localhost:8199"}}),
+    document: Object.assign(new EventTarget(), { hidden: false }),
     URL: class extends URL {
       static createObjectURL(blob) {
         const url = "blob:" + blob.type;
@@ -140,7 +154,7 @@ async function createAppHarness({
   vm.createContext(context);
   vm.runInContext(compiled.code, context, { filename: 'main.jsx (App state harness)' });
   const render = () => {
-    stateIndex = refIndex = effectIndex = 0;
+    stateIndex = refIndex = effectIndex = memoIndex = 0;
     const tree = context.__renderApp();
     return {...context.__testApp, tree};
   };
@@ -157,7 +171,8 @@ async function createAppHarness({
     size: [1024, 1024],
   };
   render();
-  return { render, effects, downloads, posts, uploads, timers, objectURLs };
+  return { render, effects, dependencies, downloads, posts, uploads, timers, objectURLs,
+    document: context.document, window: context.window };
 }
 
 function createFixtureBridge(initialPrompt = recipeModule.buildRecipe('sdxl', { prompt: 'COMFY OLD' })) {
@@ -554,6 +569,58 @@ for (const explicitCustom of [true, false]) {
   });
 }
 
+test("visibility and busy state gate catalog polling, and fresh tools share the latest catalog", async (t) => {
+  let now = 0, downloads = 0, checks = 0;
+  t.mock.method(Date, "now", () => now);
+  const info = {
+    LoadImage: {}, SaveImage: {},
+    CannyEdgePreprocessor: { output: ["IMAGE"], input: { required: { image: ["IMAGE"] } } },
+  };
+  const h = await createAppHarness({
+    api: async (path) => {
+      if (path === "/canvas-api/performance") return { preferences: { autoRefresh: true } };
+      if (path === "/canvas-api/status") { checks++; return { connected: true }; }
+      assert.equal(path, "/object_info");
+      downloads++;
+      return JSON.stringify(info);
+    },
+  });
+  const dispose = h.effects.find((f) => f.toString().includes("/canvas-api/performance"))();
+  t.after(dispose);
+  await flush();
+  const app = h.render();
+  app.refs.bridge.current = createFixtureBridge();
+  app.setters.setSource("fixture");
+  h.effects.find((f) => f.toString().includes("setCatalogReady(Object.keys"))();
+  const visibility = (hidden) => {
+    h.document.hidden = hidden;
+    h.document.dispatchEvent(new Event("visibilitychange"));
+  };
+  assert.equal(downloads, 1);
+  visibility(true);
+  assert.equal(checks, 1);
+  visibility(false);
+  await flush();
+  assert.equal(checks, 2);
+  assert.equal(downloads, 2);
+  app.setters.setBusy(true);
+  h.render();
+  visibility(true);
+  visibility(false);
+  await flush();
+  assert.equal(checks, 2);
+  app.setters.setBusy(false);
+  await elements(h.render().tree).find((n) => n.props?.title === "画像ツール").props.onClick();
+  const tools = elements(h.render().tree).find((n) => n.props?.onRefresh);
+  await tools.props.onRefresh();
+  assert.equal(downloads, 3);
+  await h.render().openImageTool("canny", {});
+  assert.equal(downloads, 3);
+  now += 15000;
+  await h.render().openImageTool("canny", {});
+  assert.equal(downloads, 4);
+});
+
 test('image tool opening archives original work and preserves explicit image bindings on round trip', async () => {
   const info={LoadImage:{input:{}},SaveImage:{input:{}},CannyEdgePreprocessor:{output:['IMAGE'],input:{required:{image:['IMAGE'],resolution:['INT',{default:512,min:64,max:4096}]}}}};
   const h=await createAppHarness({api:async path=>{assert.equal(path,'/object_info');return info;}});
@@ -617,6 +684,33 @@ for (const [loader, converter] of [["CLIPLoader", "UnlimitedSVG_ImageToSVG"], ["
     assert.ok(h.uploads.every(u => u.blob.fixture === "image"));
   });
 }
+
+test("SVG advanced controls patch the bound converter, including in older saved drafts", async () => {
+  const h = await createAppHarness(), app = h.render();
+  app.refs.bridge.current = createFixtureBridge();
+  await app.selectFamily("unlimited-svg");
+  app.setters.setSource("source");
+  app.setters.setInfo({ CLIPLoader: {}, UnlimitedSVG_ImageToSVG: {}, LoadImage: {}, SaveSVGNode: {} });
+  const field = (name) => elements(h.render().tree).find((n) => n.props?.name === name)?.props;
+  assert.equal(field("repetitionPenalty").value, 1);
+  assert.equal(field("noRepeatNgramSize").value, 0);
+  await h.render().sync();
+  const draft = await h.render().archive();
+  draft.bindings = draft.bindings.filter((b) => !["repetitionPenalty", "noRepeatNgramSize"].includes(b.key));
+  delete draft.settings.repetitionPenalty;
+  delete draft.settings.noRepeatNgramSize;
+  await h.render().restoreDraft(draft);
+  const original = h.render().refs.workflow.current;
+  field("repetitionPenalty").onChange(1.12);
+  field("noRepeatNgramSize").onChange(8);
+  const next = await h.render().sync();
+  assert.equal(next.graphId, original.graphId);
+  const converter = Object.values(next.prompt).find((node) => node.class_type === "UnlimitedSVG_ImageToSVG");
+  assert.equal(converter.inputs.repetition_penalty, 1.12);
+  assert.equal(converter.inputs.no_repeat_ngram_size, 8);
+  field("noRepeatNgramSize").onChange(2.5);
+  await assert.rejects(h.render().sync(), /noRepeatNgramSize/);
+});
 
 test("converting a history image opens an SVG recipe in canvas and archives the old work", async () => {
   const h = await createAppHarness();
@@ -768,6 +862,65 @@ test("local image import validates before replacing work and archives text-only 
   assert.equal(h.posts.length, 1);
   assert.equal(refs.workflow.current, null);
   assert.equal(refs.dirty.current, true);
+});
+
+test("canvas props are stable across unrelated edits and the mounted shortcut uses the latest state", async () => {
+  const h = await createAppHarness(), app = h.render();
+  const canvas = () => elements(h.render().tree).find((n) => n.props?.onDimensions).props;
+  const index = h.effects.findIndex((f) => f.toString().includes('"keydown"'));
+  assert.equal(h.dependencies[index].length, 0);
+  const dispose = h.effects[index]();
+  const first = canvas();
+  app.update("prompt", "edited");
+  const edited = canvas();
+  for (const key of Object.keys(first)) assert.equal(edited[key], first[key], key);
+  app.update("width", 768);
+  assert.deepEqual(Array.from(canvas().frameSize), [768, 1024]);
+  const larger = () => h.window.dispatchEvent(Object.assign(new Event("keydown"), {key: "]"}));
+  larger();
+  assert.equal(canvas().brush, 36);
+  app.setters.setSource("source");
+  h.render();
+  larger();
+  assert.equal(canvas().brush, 40);
+  dispose();
+  larger();
+  assert.equal(canvas().brush, 40);
+});
+
+test("one polling interval keeps unchanged jobs and counts consecutive missing results", async () => {
+  let missing = false;
+  const h = await createAppHarness({
+    api: async (path) => path === "/queue"
+      ? { queue_running: missing ? [] : [[1, "local"]], queue_pending: [] }
+      : {},
+  });
+  const app = h.render();
+  app.setters.setConnected(true);
+  app.setters.setJobs([{ id: "local", status: "待機中" }]);
+  app.setters.setActiveJob("local");
+  app.setters.setBusy(true);
+  h.render();
+  const index = h.effects.findIndex((f) => f.toString().includes('"/queue"'));
+  const deps = h.dependencies[index];
+  const cleanup = h.effects[index]();
+  const poll = h.timers.at(-1);
+  await poll();
+  const running = h.render().values.jobs;
+  assert.equal(running[0].status, "生成中");
+  assert.deepEqual(h.dependencies[index], deps);
+  await poll();
+  assert.equal(h.render().values.jobs, running);
+  missing = true;
+  for (let count = 1; count <= 3; count++) {
+    await poll();
+    const { values } = h.render();
+    assert.equal(values.jobs[0].missingChecks, count);
+    assert.equal(values.busy, count < 3);
+    if (count < 3) assert.deepEqual(h.dependencies[index], deps);
+  }
+  assert.notDeepEqual(h.dependencies[index], deps);
+  cleanup();
 });
 
 test("only the current text generation appears on the stage and never becomes an input", async () => {

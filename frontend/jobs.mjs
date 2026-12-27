@@ -9,8 +9,34 @@ function executionError(status) {
       )
     : "";
 }
+// Compare only polled fields, never the job's potentially large workflow/API.
+function sameField(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(b))
+    return (
+      Array.isArray(a) &&
+      a.length === b.length &&
+      b.every((item, i) => sameField(a[i], item))
+    );
+  const keys = Object.keys(b);
+  return (
+    !Array.isArray(a) &&
+    Object.keys(a).length === keys.length &&
+    keys.every((key) => Object.hasOwn(a, key) && sameField(a[key], b[key]))
+  );
+}
+
+function applyPoll(job, fields) {
+  if (
+    job.receiptChecked &&
+    Object.keys(fields).every((key) => sameField(job[key], fields[key]))
+  )
+    return job;
+  return { ...job, ...fields, receiptChecked: true };
+}
+
 export function reconcileJob(job, history, queue) {
-  job = { ...job, receiptChecked: true };
   const h = history[job.id];
   if (h) {
     const interrupted = h.status?.messages?.some(
@@ -27,41 +53,49 @@ export function reconcileJob(job, history, queue) {
       Object.values(h.outputs || {})
         .flatMap((o) => o[kind] || [])
         .filter((i) => ["output", "temp"].includes(i.type));
-    return {
-      ...job,
+    return applyPoll(job, {
       status,
       images: files("images"),
       audio: files("audio"),
       error: executionError(h.status),
       missingChecks: 0,
-    };
+    });
   }
   const contains = (items) => items?.some((item) => item[1] === job.id);
   const running = contains(queue.queue_running);
   const waiting = contains(queue.queue_pending);
   if (running || waiting)
-    return {
-      ...job,
+    return applyPoll(job, {
       status: job.cancelRequested
         ? "停止要求中"
         : running
           ? "生成中"
           : "待機中",
       missingChecks: 0,
-    };
+    });
   const queueKnown =
     Array.isArray(queue.queue_running) && Array.isArray(queue.queue_pending);
   if (job.cancelRequested)
-    return {
-      ...job,
+    return applyPoll(job, {
       status: queueKnown ? "停止" : "停止要求中",
       missingChecks: 0,
-    };
-  return {
-    ...job,
+    });
+  return applyPoll(job, {
     status: "未確認",
     missingChecks: (job.missingChecks || 0) + 1,
-  };
+  });
+}
+
+// Key by the observed object so a late poll cannot overwrite a cancellation.
+export function mergePolledJobs(current, updates) {
+  let next = current;
+  current.forEach((job, index) => {
+    const update = updates.get(job);
+    if (!update || update === job) return;
+    if (next === current) next = current.slice();
+    next[index] = update;
+  });
+  return next;
 }
 export const pendingJob = (job) =>
   ["生成中", "待機中", "停止要求中", "未確認"].includes(job.status);

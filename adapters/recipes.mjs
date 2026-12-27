@@ -682,12 +682,23 @@ const UNLIMITED_SVG_SPEC = {
     supportsImageInput: true,
     supportsMask: false,
     loaderKind: 'text_encoder',
-    defaults: { temperature: 0, maxTokens: 30000, imageSize: 2048, autoCloseSvg: true, cropToAspect: false },
+    defaults: {
+      temperature: 0, maxTokens: 30000, imageSize: 2048, autoCloseSvg: true, cropToAspect: false,
+      repetitionPenalty: 1, noRepeatNgramSize: 0,
+    },
     limitations: ['Requires an input image and a compatible Unlimited-SVG extension.'],
   },
   requiredNodes: ['LoadImage', 'SaveSVGNode', 'CLIPLoader', 'UnlimitedSVG_ImageToSVG', 'UnlimitedSVGLoader', 'UnlimitedSVGImageToSVG'],
   build: buildUnlimitedSvgPrompt,
 };
+
+export function readSvgRepetitionControls(raw) {
+  const defaults = UNLIMITED_SVG_SPEC.capabilities.defaults;
+  return {
+    repetition_penalty: readNumber(raw.repetitionPenalty, 'repetitionPenalty', { min: 0.5, max: 2, defaultValue: defaults.repetitionPenalty }),
+    no_repeat_ngram_size: readInteger(raw.noRepeatNgramSize, 'noRepeatNgramSize', { min: 0, max: 64, defaultValue: defaults.noRepeatNgramSize }),
+  };
+}
 
 function buildUnlimitedSvgPrompt(spec, parsed) {
   const { raw, image, clip } = parsed;
@@ -715,7 +726,7 @@ function buildUnlimitedSvgPrompt(spec, parsed) {
     const model = graph.add('CLIPLoader', { clip_name: clip ?? 'unlimited_svg_bf16.safetensors', type: 'stable_diffusion', device: 'default' });
     converter = graph.add('UnlimitedSVG_ImageToSVG', {
       ...inputs, model: [model, 0], max_tokens: maxTokens, top_p: 1, top_k: 0,
-      repetition_penalty: 1, no_repeat_ngram_size: 0, image_size: imageSize,
+      ...readSvgRepetitionControls(raw), image_size: imageSize,
       prompt: parsed.promptText.trim() ? parsed.promptText : '<image> SVG:',
       auto_close_svg: raw.autoCloseSvg ?? defaults.autoCloseSvg,
       crop_to_aspect: raw.cropToAspect ?? defaults.cropToAspect,

@@ -26,10 +26,56 @@ test("failed jobs expose a bounded node-specific error", () => {
   assert.match(job.error, /^ControlNet: Incompatible VAE/);
   assert.ok(job.error.length <= 600);
 });
-import { reconcileJob } from "../frontend/jobs.mjs";
+import { mergePolledJobs, reconcileJob } from "../frontend/jobs.mjs";
 import * as jobs from "../frontend/jobs.mjs";
 import { cancelJob } from "../frontend/jobs.mjs";
 import { mergeRecoveredJobs } from "../frontend/jobs.mjs";
+test("unchanged polls preserve job and array identity including image and audio metadata", () => {
+  const history = {
+    mine: {
+      status: { completed: false },
+      outputs: {
+        1: {
+          images: [{ type: "output", filename: "a.png", subfolder: "one" }],
+          audio: [{ type: "temp", filename: "b.wav", metadata: { channels: 2 } }],
+        },
+      },
+    },
+  };
+  const mine = reconcileJob({ id: "mine" }, history, {});
+  const other = { id: "other", status: "完了" };
+  const current = [other, mine];
+  const poll = (h) => mergePolledJobs(current,
+    new Map([[mine, reconcileJob(mine, h, {})]]));
+  assert.equal(poll(structuredClone(history)), current);
+  for (const change of [
+    (h) => { h.mine.outputs[1].images[0].subfolder = "two"; },
+    (h) => { h.mine.outputs[1].audio[0].metadata.channels = 1; },
+    (h) => { h.mine.outputs[1].audio = []; },
+    (h) => { h.mine.status.completed = true; },
+    (h) => { h.mine.status.messages = [["execution_error", { exception_message: "failed" }]]; },
+  ]) {
+    const updated = structuredClone(history);
+    change(updated);
+    const next = poll(updated);
+    assert.notEqual(next, current);
+    assert.equal(next[0], other);
+    assert.notEqual(next[1], mine);
+  }
+});
+
+test("poll receipts, missing counts and cancellations are not lost to the reference fast path", () => {
+  const queue = { queue_running: [[1, "mine"]], queue_pending: [] };
+  const job = { id: "mine", status: "生成中", missingChecks: 0 };
+  const checked = reconcileJob(job, {}, queue);
+  assert.equal(checked.receiptChecked, true);
+  assert.equal(reconcileJob(checked, {}, queue), checked);
+  const missing = reconcileJob(checked, {}, {});
+  assert.equal(reconcileJob(missing, {}, {}).missingChecks, 2);
+  const cancelled = [{ ...job, cancelRequested: true, status: "停止要求中" }];
+  assert.equal(mergePolledJobs(cancelled, new Map([[job, checked]])), cancelled);
+});
+
 test("delayed recovery preserves newly submitted jobs and known completion", () => {
   const current = [
     { id: "new", created: 2, status: "生成中" },

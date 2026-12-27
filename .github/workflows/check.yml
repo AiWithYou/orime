@@ -12,6 +12,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - run: npm ci
       - run: npm test
       - run: powershell.exe -NoProfile -File tests/process-lifecycle.ps1

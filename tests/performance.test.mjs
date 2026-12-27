@@ -1,8 +1,134 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { api } from "../frontend/api.mjs";
 import { monitorComfy } from "../frontend/performance.mjs";
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test("identical catalog text skips parsing and publication until changed or forced", async (t) => {
+  let next,
+    raw = '{"Tool":{"input":{}}}';
+  const received = [];
+  const parse = t.mock.method(JSON, "parse");
+  const parses = () =>
+    parse.mock.calls.filter(({ arguments: [s] }) => s.includes('"Tool"'))
+      .length;
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    assert.equal("rawText" in options, false);
+    return {
+      ok: true,
+      text: async () => (path === "/object_info" ? raw : '{"connected":true}'),
+    };
+  });
+  const monitor = monitorComfy({
+    api,
+    onConnection() {},
+    onInfo(info) {
+      received.push(info);
+    },
+    onError: assert.fail,
+    schedule(fn) {
+      next = fn;
+    },
+    cancel() {},
+  });
+  t.after(() => monitor.dispose());
+  await flush();
+  for (let i = 0; i < 10; i++) await next();
+  assert.equal(parses(), 1);
+  assert.equal(received.length, 1);
+  assert.ok(monitor.isFresh(received[0]));
+  raw += "\n";
+  await next();
+  assert.equal(parses(), 2);
+  assert.equal(received.length, 2);
+  assert.equal(monitor.isFresh(received[0]), false);
+  raw = '{"Tool":{"changed":true}}';
+  await next();
+  assert.equal(received[2].Tool.changed, true);
+  monitor.refresh();
+  await flush();
+  assert.equal(parses(), 4);
+  assert.equal(received.length, 4);
+  assert.notEqual(received[2], received[3]);
+});
+
+test("pause skips all automatic I/O, resume respects preferences, manual refresh still runs", async () => {
+  let next,
+    paused = false,
+    auto = true,
+    delay;
+  const paths = [],
+    received = [];
+  const monitor = monitorComfy({
+    api: async (path) => {
+      paths.push(path);
+      return path === "/object_info" ? '{"Tool":{}}' : { connected: true };
+    },
+    shouldPause: () => paused,
+    shouldAutoRefresh: () => auto,
+    onConnection() {},
+    onInfo: (info) => received.push(info),
+    onError: assert.fail,
+    schedule(fn, ms) {
+      next = fn;
+      delay = ms;
+    },
+    cancel() {},
+  });
+  await flush();
+  assert.equal(paths.length, 2);
+  paused = true;
+  await next();
+  await next();
+  assert.equal(delay, 15000);
+  assert.equal(paths.length, 2);
+  monitor.refresh();
+  await flush();
+  assert.equal(received.length, 2);
+  paused = false;
+  monitor.resume();
+  await flush();
+  assert.equal(paths.length, 6);
+  assert.equal(received.length, 2);
+  auto = false;
+  await next();
+  assert.equal(paths.length, 7);
+  assert.equal(paths.at(-1), "/canvas-api/status");
+  monitor.dispose();
+});
+
+test("a rejected catalog cannot poison the text cache or extend its freshness", async (t) => {
+  let now = 0,
+    raw = '{"Tool":{}}',
+    next;
+  t.mock.method(Date, "now", () => now);
+  const received = [],
+    errors = [];
+  const monitor = monitorComfy({
+    api: async (path) => (path === "/object_info" ? raw : { connected: true }),
+    onConnection() {},
+    onInfo: (info) => received.push(info),
+    onError: (error) => errors.push(error),
+    schedule(fn) {
+      next = fn;
+    },
+    cancel() {},
+  });
+  await flush();
+  now = 15000;
+  assert.equal(monitor.isFresh(received[0]), false);
+  await next();
+  assert.ok(monitor.isFresh(received[0]));
+  now = 30000;
+  raw = "{";
+  await next();
+  await next();
+  assert.equal(errors.length, 2);
+  assert.equal(monitor.isFresh(received[0]), false);
+  assert.equal(received.length, 1);
+  monitor.dispose();
+});
 
 test("a long outage backs off and manual refresh restarts fast checks", async () => {
   let next, delay;
