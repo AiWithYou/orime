@@ -125,6 +125,22 @@ function advancedPromptBinding(prompt, samplerId) {
     roles,
   };
 }
+const svgRepetitionKeys = {
+  repetition_penalty: "repetitionPenalty",
+  no_repeat_ngram_size: "noRepeatNgramSize",
+};
+
+// Old drafts have these inputs but no bindings. Only extend the converter
+// already identified by the draft; inspectBindings still guards linked inputs.
+export function missingSvgBindings(bindings) {
+  const converter = bindings.find((b) => b.type === "UnlimitedSVG_ImageToSVG");
+  if (!converter) return [];
+  const { nodeId, type } = converter;
+  return Object.entries(svgRepetitionKeys)
+    .filter(([, key]) => !bindings.some((b) => b.key === key))
+    .map(([input, key]) => ({ nodeId, type, input, key }));
+}
+
 export function recipeBindings(prompt) {
   const samplerEntry = Object.entries(prompt).find(
     ([, n]) => n.class_type === "KSampler",
@@ -232,6 +248,8 @@ export function recipeBindings(prompt) {
         )
       )
         key = svgKeys[input] ?? key;
+      if (n.class_type === "UnlimitedSVG_ImageToSVG")
+        key = svgRepetitionKeys[input] ?? key;
       if (n.class_type === "UnlimitedSVGLoader" && input === "model_name")
         key = "clip";
       if (input === "text" || input === "prompt")

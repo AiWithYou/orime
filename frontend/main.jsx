@@ -1,4 +1,10 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
   Save,
@@ -38,6 +44,7 @@ import {
   validatePrompt,
   inspectBindings,
   recipeBindings,
+  missingSvgBindings,
   inputChoices,
 } from "./graph.mjs";
 import {
@@ -49,6 +56,7 @@ import {
 import {
   generationProgress,
   reconcileJob,
+  mergePolledJobs,
   pendingJob,
   shouldPollJob,
   cancelJob,
@@ -184,6 +192,149 @@ function ReferenceThumbnail({ reference, number, locked, onRemove }) {
   );
 }
 
+// The poller preserves unchanged job objects, including their output URLs.
+const historyEntries = new WeakMap();
+function historyEntry(job) {
+  if (!historyEntries.has(job)) {
+    historyEntries.set(job, {
+      ...job,
+      label:
+        families.find(([id]) => id === job.family)?.[1].split(" (")[0] ??
+        job.family,
+      images: (job.images || []).map((image, i) => ({
+        image,
+        key: job.id + ":" + i,
+        url: imageURL(image),
+        svg: isSvgImage(image),
+      })),
+    });
+  }
+  return historyEntries.get(job);
+}
+
+const HistoryItem = React.memo(function HistoryItem({
+  job,
+  audioUrl,
+  resultKey,
+  connected,
+  request,
+  cancel,
+}) {
+  return (
+    <article>
+      <span className="job-meta">
+        <span>{job.label}</span>
+        <em className={"status-badge " + statusTone(job.status)}>
+          {job.status}
+        </em>
+      </span>
+      {["生成中", "待機中"].includes(job.status) && (
+        <button onClick={() => cancel(job.id)}>
+          <Square size={13} />
+          停止
+        </button>
+      )}
+      {job.audio?.map((file, i) => (
+        <div className="result-actions" key={i}>
+          <button
+            title={file.filename}
+            onClick={() => request("listen", file, "engine")}
+            aria-current={audioUrl === imageURL(file) ? "true" : undefined}
+          >
+            <Headphones size={14} />
+            試聴{job.audio.length > 1 ? ` ${i + 1}` : ""}
+          </button>
+          <a
+            title="音声を保存"
+            href={imageURL(file)}
+            download={file.filename}
+            onClick={(e) => {
+              if (connected) return;
+              e.preventDefault();
+              request("download", file, "engine");
+            }}
+          >
+            <Download size={15} />
+          </a>
+        </div>
+      ))}
+      {job.images.map(({ image, key, url, svg }) => (
+        <div key={key}>
+          <button
+            className={svg ? "thumb thumb-svg" : "thumb"}
+            title="生成結果を拡大"
+            onClick={() => request("preview", key, "engine")}
+            aria-current={resultKey === key ? "true" : undefined}
+          >
+            {connected ? (
+              <img loading="lazy" src={url} alt={job.prompt || "生成結果"} />
+            ) : (
+              "画像を表示"
+            )}
+          </button>
+          <div className="result-actions">
+            <button
+              title="編集に使う"
+              onClick={() => request("adopt", image, "engine")}
+            >
+              <Pencil size={13} />
+              編集に使う
+            </button>
+            <a
+              title={svg ? "SVGを保存" : "画像を保存"}
+              href={url}
+              download={image.filename}
+              onClick={(e) => {
+                if (connected) return;
+                e.preventDefault();
+                request("download", image, "engine");
+              }}
+            >
+              <Download size={15} />
+            </a>
+          </div>
+        </div>
+      ))}
+      {job.prompt && <p title={job.prompt}>{job.prompt}</p>}
+      {job.error && (
+        <details className="job-error">
+          <summary>失敗の詳細</summary>
+          <span>{job.error}</span>
+        </details>
+      )}
+      {(job.hasGraph || job.workflow?.nodes || job.api) && (
+        <button
+          className="reopen"
+          title="このワークフローを開く"
+          onClick={() => request("reopen", job)}
+        >
+          <RotateCcw size={14} />
+          ノードで開く
+        </button>
+      )}
+    </article>
+  );
+});
+
+function useLatest(value) {
+  const latest = useRef(value);
+  useLayoutEffect(() => {
+    latest.current = value;
+  });
+  return latest;
+}
+
+// Keep event props stable while reading the most recently committed state.
+function useStableEvent(callback) {
+  const latest = useLatest(callback);
+  return useMemo(
+    () =>
+      (...args) =>
+        latest.current(...args),
+    [latest],
+  );
+}
+
 function App({ onShutdown } = {}) {
   const [preview, setPreview] = useState(null);
   const [resultJob, setResultJob] = useState(null);
@@ -242,12 +393,27 @@ function App({ onShutdown } = {}) {
   const completedPrompt = useRef(null),
     pollNow = useRef(null);
   const [progress, setProgress] = useState("");
+  const busyRef = useLatest(busy);
+  const latestJobs = useLatest(jobs);
+  const pendingIdsKey = useMemo(
+    () =>
+      jobs
+        .filter(shouldPollJob)
+        .map((job) => job.id)
+        .sort()
+        .join(","),
+    [jobs],
+  );
   const ideogram = family === "ideogram-4.6" && !custom;
   const ideogramSupport = detectIdeogram46Support(info);
   const topologyLocked = !!workflow.current && !dirty.current;
   const autoSize = ideogram && !!source && settings.autoSize !== false;
   const fixedSize = autoSize || (!!source && family === "sdxl");
   const svgRecipe = family === "unlimited-svg" && !custom;
+  const frameSize = useMemo(
+    () => (custom || svgRecipe ? null : [settings.width, settings.height]),
+    [custom, svgRecipe, settings.width, settings.height],
+  );
   const audioRecipe = isAudioFamily(family) && !custom;
   const music = audioRecipe && family === "ace-music-v1-flash";
   const cacheOption = !custom && supportsEasyCache(family);
@@ -279,22 +445,7 @@ function App({ onShutdown } = {}) {
       : d.canvasImage || d.canvasMask || d.canvasReferences?.length
         ? "engine"
         : archiveNeeds;
-  const history = useMemo(
-    () =>
-      jobs.map((job) => ({
-        ...job,
-        label:
-          families.find(([id]) => id === job.family)?.[1].split(" (")[0] ??
-          job.family,
-        images: (job.images || []).map((image, i) => ({
-          image,
-          key: job.id + ":" + i,
-          url: imageURL(image),
-          svg: isSvgImage(image),
-        })),
-      })),
-    [jobs],
-  );
+  const history = useMemo(() => jobs.map(historyEntry), [jobs]);
   const outputs = useMemo(
     () => history.flatMap((job) => job.images),
     [history],
@@ -360,10 +511,10 @@ function App({ onShutdown } = {}) {
     };
   }, [connected, clientId]);
 
-  const fail = (e) => {
+  const fail = useStableEvent((e) => {
     setError(e.message || String(e));
     setBusy(false);
-  };
+  });
   useEffect(() => {
     bridge.current = createBridge(iframe, () => setReady(true));
     return () => bridge.current.dispose();
@@ -385,7 +536,8 @@ function App({ onShutdown } = {}) {
       monitor.current = monitorComfy({
         api,
         deferred: state?.deferred,
-        autoRefresh: () => autoRefresh.current,
+        shouldAutoRefresh: () => autoRefresh.current,
+        shouldPause: () => document.hidden || busyRef.current,
         onConnection(online) {
           setConnected(online);
           if (!online) setCatalogReady(false);
@@ -401,9 +553,14 @@ function App({ onShutdown } = {}) {
         onError: () => setMessage("モデル・ノード一覧を取得できません"),
       });
     }
+    const resume = () => {
+      if (!document.hidden) monitor.current?.resume();
+    };
+    document.addEventListener("visibilitychange", resume);
     connect();
     return () => {
       disposed = true;
+      document.removeEventListener("visibilitychange", resume);
       monitor.current?.dispose();
     };
   }, []);
@@ -550,32 +707,34 @@ function App({ onShutdown } = {}) {
         .catch(() => {});
   }, [dialog]);
   useEffect(() => {
-    if (!connected) return;
-    const pending = jobs.filter(shouldPollJob);
-    if (!pending.length) return;
+    if (!connected || !pendingIdsKey) return;
     let stopped = false;
     let inFlight = false;
     const poll = async () => {
-      if (inFlight) return;
+      if (inFlight || stopped) return;
       inFlight = true;
       try {
+        // The IDs can stay the same while missingChecks or cancellation changes.
+        const pending = latestJobs.current.filter(shouldPollJob);
         completedPrompt.current = null;
         const histories = await Promise.all(
           pending.map((job) => api("/history/" + encodeURIComponent(job.id))),
         );
+        if (stopped) return;
         const queue = pending.some((job, i) => !histories[i][job.id])
           ? await api("/queue")
           : {};
-        const updates = pending.map((job, i) =>
-          reconcileJob(job, histories[i], queue),
-        );
         if (stopped) return;
-        setJobs((current) =>
-          current.map((j) =>
-            pending.includes(j) ? updates.find((u) => u.id === j.id) || j : j,
-          ),
+        const updates = new Map(
+          pending.map((job, i) => [
+            job,
+            reconcileJob(job, histories[i], queue),
+          ]),
         );
-        const active = updates.find((j) => j.id === activeJob);
+        const active = updates.get(
+          latestJobs.current.find((job) => job.id === activeJob),
+        );
+        setJobs((current) => mergePolledJobs(current, updates));
         if (active && (!pendingJob(active) || !shouldPollJob(active))) {
           progressPrompt.current = null;
           completedPrompt.current = null;
@@ -615,7 +774,7 @@ function App({ onShutdown } = {}) {
       pollNow.current = null;
       clearInterval(timer);
     };
-  }, [connected, activeJob, jobs, runtime]);
+  }, [connected, activeJob, pendingIdsKey, runtime]);
   async function cancel(id) {
     try {
       const result = await cancelJob(api, post, id);
@@ -677,12 +836,20 @@ function App({ onShutdown } = {}) {
       fail(e);
     }
   }
+  async function refreshInfo(force = true) {
+    if (monitor.current) return monitor.current.loadInfo(force);
+    const fresh = await api("/object_info");
+    setInfo(fresh);
+    return fresh;
+  }
   async function openImageTool(name, values) {
     if (!ready || !source)
       throw Error("ComfyUIの接続と入力画像を確認してください");
     const tool = imageTools.find((t) => t.id === name);
-    const fresh = await api("/object_info");
-    setInfo(fresh);
+    const fresh =
+      info[tool.type] && monitor.current?.isFresh(info)
+        ? info
+        : await refreshInfo(false);
     const image = await canvasFile();
     const mask =
       tool.mask && canvas.current.hasMask()
@@ -732,6 +899,13 @@ function App({ onShutdown } = {}) {
     return names;
   }
 
+  async function validateSvgPatch(values) {
+    if (!("repetitionPenalty" in values || "noRepeatNgramSize" in values))
+      return;
+    const url = "/canvas-api/recipes.mjs";
+    const { readSvgRepetitionControls } = await import(/* @vite-ignore */ url);
+    readSvgRepetitionControls(values);
+  }
   async function archive() {
     let snap = null;
     let sameGraph = true;
@@ -751,6 +925,7 @@ function App({ onShutdown } = {}) {
             .filter((k) => !checked.blocked[k])
             .map((k) => [k, settings[k]]),
         );
+        if (svgRecipe) await validateSvgPatch(values);
         snap = await bridge.current.call("patch", {
           bindings: bindings.current,
           values,
@@ -813,6 +988,15 @@ function App({ onShutdown } = {}) {
       ? await bridge.current.call("load-workflow", { workflow: d.workflow })
       : null;
     bindings.current = d.bindings || [];
+    let restoredSettings = d.settings || initial;
+    if (d.family === "unlimited-svg" && !d.custom && workflow.current) {
+      const added = missingSvgBindings(bindings.current);
+      if (added.length) {
+        const { values } = inspectBindings(workflow.current.prompt, added);
+        restoredSettings = { ...values, ...restoredSettings };
+        bindings.current = [...bindings.current, ...added];
+      }
+    }
     imageBindings.current = d.imageBindings || [];
     const inputs = canvasInputs(
       workflow.current?.prompt || {},
@@ -833,7 +1017,7 @@ function App({ onShutdown } = {}) {
         ? 2
         : 1,
     );
-    setSettings(d.settings || initial);
+    setSettings(restoredSettings);
     setFamily(d.family || "sdxl");
     setPins(d.pins || []);
     setExtras(d.extras || { loras: [], scale: 1, upscaler: "" });
@@ -1056,6 +1240,7 @@ function App({ onShutdown } = {}) {
               .map((k) => [k, settings[k]]),
           );
       Object.assign(values, imageValues);
+      if (svgRecipe) await validateSvgPatch(values);
       const snap = Object.keys(values).length
         ? await bridge.current.call("patch", {
             graphId: workflow.current?.graphId,
@@ -1400,49 +1585,59 @@ function App({ onShutdown } = {}) {
     mobile.addEventListener("change", closeHistory);
     return () => mobile.removeEventListener("change", closeHistory);
   }, []);
+  const keyDown = useLatest((event) => {
+    if (waiting) {
+      if (event.key === "Escape") setWaiting(null);
+      return;
+    }
+    if (event.key === "Escape") {
+      if (dialog) {
+        setDialog(false);
+        return;
+      }
+      if (toolsOpen) {
+        setToolsOpen(false);
+        return;
+      }
+      if (showHistory && !preview) {
+        setShowHistory(false);
+        return;
+      }
+    }
+    if (mode !== "canvas" || dialog || toolsOpen || preview || showHistory)
+      return;
+    const action = shortcutAction(event);
+    if (!action) return;
+    event.preventDefault();
+    if (action === "generate" && canRun) request("generate");
+    if (action === "save" && !busy) request("save", null, archiveNeeds);
+    if (!source) return;
+    if (
+      svgRecipe &&
+      ["brush", "erase", "undo", "redo", "smaller", "larger"].includes(action)
+    )
+      return;
+    if (["brush", "erase", "hand"].includes(action)) setTool(action);
+    if (action === "undo") canvas.current?.undo();
+    if (action === "redo") canvas.current?.redo();
+    if (action === "fit") canvas.current?.fit();
+    if (action === "smaller") setBrush((v) => Math.max(4, v - 4));
+    if (action === "larger") setBrush((v) => Math.min(180, v + 4));
+  });
   useEffect(() => {
-    const handler = (event) => {
-      if (waiting) {
-        if (event.key === "Escape") setWaiting(null);
-        return;
-      }
-      if (event.key === "Escape") {
-        if (dialog) {
-          setDialog(false);
-          return;
-        }
-        if (toolsOpen) {
-          setToolsOpen(false);
-          return;
-        }
-        if (showHistory && !preview) {
-          setShowHistory(false);
-          return;
-        }
-      }
-      if (mode !== "canvas" || dialog || toolsOpen || preview || showHistory)
-        return;
-      const action = shortcutAction(event);
-      if (!action) return;
-      event.preventDefault();
-      if (action === "generate" && canRun) request("generate");
-      if (action === "save" && !busy) request("save", null, archiveNeeds);
-      if (!source) return;
-      if (
-        svgRecipe &&
-        ["brush", "erase", "undo", "redo", "smaller", "larger"].includes(action)
-      )
-        return;
-      if (["brush", "erase", "hand"].includes(action)) setTool(action);
-      if (action === "undo") canvas.current?.undo();
-      if (action === "redo") canvas.current?.redo();
-      if (action === "fit") canvas.current?.fit();
-      if (action === "smaller") setBrush((v) => Math.max(4, v - 4));
-      if (action === "larger") setBrush((v) => Math.min(180, v + 4));
-    };
+    const handler = (event) => keyDown.current(event);
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  });
+  }, []);
+  const onPreview = useStableEvent(() => setPreview(result.key));
+  const onAdopt = useStableEvent(() => adopt(result.image).catch(fail));
+  const onDismissResult = useStableEvent(() => setResultJob(null));
+  const onSource = useStableEvent(newSource);
+  const onOpenFile = useStableEvent(openFile);
+  const onRemove = useStableEvent(() => request("remove", null, archiveNeeds));
+  const requestFromHistory = useStableEvent(request);
+  const cancelFromHistory = useStableEvent(cancel);
+  const audioUrl = audioFile && imageURL(audioFile);
   return (
     <main>
       <header inert={!!waiting}>
@@ -1579,9 +1774,7 @@ function App({ onShutdown } = {}) {
             {ideogram && connected && !ideogramSupport.supported && (
               <div className="binding-note">
                 Ideogram 4.6 には ComfyUI v0.48.0 以降が必要です。
-                <button
-                  onClick={() => api("/object_info").then(setInfo).catch(fail)}
-                >
+                <button onClick={() => refreshInfo().catch(fail)}>
                   接続を更新
                 </button>
               </div>
@@ -1607,11 +1800,7 @@ function App({ onShutdown } = {}) {
                       >
                         jtydhr88版 ↗
                       </a>
-                      <button
-                        onClick={() =>
-                          api("/object_info").then(setInfo).catch(fail)
-                        }
-                      >
+                      <button onClick={() => refreshInfo().catch(fail)}>
                         接続を更新
                       </button>
                     </div>
@@ -1661,6 +1850,30 @@ function App({ onShutdown } = {}) {
                 {svgBackend === "nynxz" && (
                   <details>
                     <summary>詳細設定</summary>
+                    <Field
+                      name="repetitionPenalty"
+                      label="反復ペナルティ"
+                      title="1で無効。1より大きくすると繰り返しを抑えます。"
+                      type="number"
+                      min={0.5}
+                      max={2}
+                      step={0.01}
+                      value={settings.repetitionPenalty ?? 1}
+                      disabled={!!blocked.repetitionPenalty}
+                      onChange={(v) => update("repetitionPenalty", v)}
+                    />
+                    <Field
+                      name="noRepeatNgramSize"
+                      label="反復禁止長"
+                      title="繰り返しを禁止するトークン列の長さ。0で無効。"
+                      type="number"
+                      min={0}
+                      max={64}
+                      step={1}
+                      value={settings.noRepeatNgramSize ?? 0}
+                      disabled={!!blocked.noRepeatNgramSize}
+                      onChange={(v) => update("noRepeatNgramSize", v)}
+                    />
                     <label className="field-row">
                       処理解像度
                       <select
@@ -2156,13 +2369,11 @@ function App({ onShutdown } = {}) {
         ) : (
           <Canvas
             ref={canvas}
-            frameSize={
-              custom || svgRecipe ? null : [settings.width, settings.height]
-            }
+            frameSize={frameSize}
             result={result}
-            onPreview={() => setPreview(result.key)}
-            onAdopt={() => adopt(result.image).catch(fail)}
-            onDismissResult={() => setResultJob(null)}
+            onPreview={onPreview}
+            onAdopt={onAdopt}
+            onDismissResult={onDismissResult}
             maskEnabled={!svgRecipe}
             maskHistoryMiB={preferences?.maskHistoryMiB}
             pasteActive={
@@ -2176,9 +2387,9 @@ function App({ onShutdown } = {}) {
             source={source}
             maskSource={maskSource}
             onDimensions={setSourceSize}
-            onSource={newSource}
-            onOpenFile={openFile}
-            onRemove={() => request("remove", null, archiveNeeds)}
+            onSource={onSource}
+            onOpenFile={onOpenFile}
+            onRemove={onRemove}
             onError={fail}
             tool={tool}
             setTool={setTool}
@@ -2209,106 +2420,15 @@ function App({ onShutdown } = {}) {
             <p className="history-empty">まだ履歴はありません</p>
           )}
           {history.map((job) => (
-            <article key={job.id}>
-              <span className="job-meta">
-                <span>{job.label}</span>
-                <em className={"status-badge " + statusTone(job.status)}>
-                  {job.status}
-                </em>
-              </span>
-              {["生成中", "待機中"].includes(job.status) && (
-                <button onClick={() => cancel(job.id)}>
-                  <Square size={13} />
-                  停止
-                </button>
-              )}
-              {job.audio?.map((file, i) => (
-                <div className="result-actions" key={i}>
-                  <button
-                    title={file.filename}
-                    onClick={() => request("listen", file, "engine")}
-                    aria-current={
-                      audioFile && imageURL(audioFile) === imageURL(file)
-                        ? "true"
-                        : undefined
-                    }
-                  >
-                    <Headphones size={14} />
-                    試聴{job.audio.length > 1 ? ` ${i + 1}` : ""}
-                  </button>
-                  <a
-                    title="音声を保存"
-                    href={imageURL(file)}
-                    download={file.filename}
-                    onClick={(e) => {
-                      if (connected) return;
-                      e.preventDefault();
-                      request("download", file, "engine");
-                    }}
-                  >
-                    <Download size={15} />
-                  </a>
-                </div>
-              ))}
-              {job.images.map(({ image, key, url, svg }) => (
-                <div key={key}>
-                  <button
-                    className={svg ? "thumb thumb-svg" : "thumb"}
-                    title="生成結果を拡大"
-                    onClick={() => request("preview", key, "engine")}
-                    aria-current={result?.key === key ? "true" : undefined}
-                  >
-                    {connected ? (
-                      <img
-                        loading="lazy"
-                        src={url}
-                        alt={job.prompt || "生成結果"}
-                      />
-                    ) : (
-                      "画像を表示"
-                    )}
-                  </button>
-                  <div className="result-actions">
-                    <button
-                      title="編集に使う"
-                      onClick={() => request("adopt", image, "engine")}
-                    >
-                      <Pencil size={13} />
-                      編集に使う
-                    </button>
-                    <a
-                      title={svg ? "SVGを保存" : "画像を保存"}
-                      href={url}
-                      download={image.filename}
-                      onClick={(e) => {
-                        if (connected) return;
-                        e.preventDefault();
-                        request("download", image, "engine");
-                      }}
-                    >
-                      <Download size={15} />
-                    </a>
-                  </div>
-                </div>
-              ))}
-              {job.prompt && <p title={job.prompt}>{job.prompt}</p>}
-              {job.error && (
-                <details className="job-error">
-                  <summary>失敗の詳細</summary>
-                  <span>{job.error}</span>
-                </details>
-              )}
-              {(job.hasGraph || job.workflow?.nodes || job.api) && (
-                <button
-                  className="reopen"
-                  title="このワークフローを開く"
-                  onClick={() => request("reopen", job)}
-                >
-                  <RotateCcw size={14} />
-                  ノードで開く
-                </button>
-              )}
-            </article>
+            <HistoryItem
+              key={job.id}
+              job={job}
+              audioUrl={audioUrl}
+              resultKey={result?.key}
+              connected={connected}
+              request={requestFromHistory}
+              cancel={cancelFromHistory}
+            />
           ))}
         </aside>
         {loadNodes && (connected || ready) && (
@@ -2661,7 +2781,7 @@ function App({ onShutdown } = {}) {
           hasMask={!!canvas.current?.hasMask()}
           onClose={() => setToolsOpen(false)}
           onOpen={openImageTool}
-          onRefresh={async () => setInfo(await api("/object_info"))}
+          onRefresh={refreshInfo}
         />
       )}
     </main>

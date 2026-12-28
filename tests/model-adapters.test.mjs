@@ -878,6 +878,24 @@ for (const [backend, converter, loader, filename] of [
     }
   });
 }
+test("Unlimited-SVG accepts bounded loop controls only on the Nynxz converter", () => {
+  for (const [repetitionPenalty, noRepeatNgramSize] of [[0.5, 0], [1.15, 6], [2, 64]]) {
+    const settings = {image: "source.png", repetitionPenalty, noRepeatNgramSize};
+    const graph = buildRecipe("unlimited-svg", settings);
+    const inputs = findSingleNode(graph, "UnlimitedSVG_ImageToSVG").inputs;
+    assert.equal(inputs.repetition_penalty, repetitionPenalty);
+    assert.equal(inputs.no_repeat_ngram_size, noRepeatNgramSize);
+    const alternate = buildRecipe("unlimited-svg", {...settings, backend: "jtydhr88"});
+    assert.deepEqual(alternate, buildRecipe("unlimited-svg", {image: "source.png", backend: "jtydhr88"}));
+  }
+  for (const [key, invalid] of [
+    ["repetitionPenalty", [0.49, 2.01, NaN, "1", null]],
+    ["noRepeatNgramSize", [-1, 1.5, 65, Infinity, "4", null]],
+  ]) {
+    for (const value of invalid)
+      assert.throws(() => buildRecipe("unlimited-svg", {image: "a.png", [key]: value}), new RegExp(key));
+  }
+});
 test("Unlimited-SVG rejects incompatible inputs and invalid generation settings", () => {
   for (const [key, value] of Object.entries({image: "", mask: true, checkpoint: "a", unet: "a",
     vae: "a", lora: "a", modelPatch: "a", temperature: 2.1, maxTokens: 63, imageSize: 512, backend: "other"})) {

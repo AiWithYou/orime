@@ -29,7 +29,7 @@ import { drawMaskInput } from "./canvas-inputs.mjs";
 import { MaskHistory } from "./mask-history.mjs";
 import { clampZoom, fitScale, zoomOffset } from "./editor-controls.mjs";
 
-export default forwardRef(function Canvas(
+const Canvas = forwardRef(function Canvas(
   {
     source,
     frameSize,
@@ -681,6 +681,8 @@ export default forwardRef(function Canvas(
     </section>
   );
 });
+
+export default React.memo(Canvas);
 
 function EmptyStage({ frameSize, onOpen }) {
   const [w, h] = frameSize ?? [];

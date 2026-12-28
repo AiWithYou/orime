@@ -1,6 +1,7 @@
-export async function api(path, options = {}) {
+export async function api(path, { rawText = false, ...options } = {}) {
   const response = await fetch(path, options);
   const text = await response.text();
+  if (rawText && response.ok) return text;
   let data;
   try {
     data = JSON.parse(text);

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { recipeBindings, inputChoices } from "../frontend/graph.mjs";
+import { recipeBindings, inputChoices, missingSvgBindings } from "../frontend/graph.mjs";
 import { buildRecipe } from "../adapters/recipes.mjs";
 test("rewired prompt roles are blocked instead of writing negative conditioning", () => {
   const prompt = buildRecipe("sdxl", { prompt: "sun", negative: "rain" });
@@ -139,7 +139,24 @@ test("SVG recipe controls round-trip without binding unrelated prompts or loader
     graph.extra = {class_type: "UpscaleModelLoader", inputs: {model_name: "upscale"}};
     const {values, blocked} = inspectBindings(graph, recipeBindings(graph));
     assert.deepEqual(values, {clip: "a", seed: 34, temperature: 0, maxTokens: 30000,
-      ...(backend === "nynxz" && {imageSize: 2048, autoCloseSvg: true, cropToAspect: false})});
+      ...(backend === "nynxz" && {imageSize: 2048, autoCloseSvg: true, cropToAspect: false,
+        repetitionPenalty: 1, noRepeatNgramSize: 0})});
     assert.deepEqual(blocked, {});
   }
+});
+
+test("old SVG drafts follow only their saved converter and keep linked controls blocked", () => {
+  const graph = buildRecipe("unlimited-svg", { image: "a.png", repetitionPenalty: 1.2 });
+  const bindings = recipeBindings(graph);
+  assert.deepEqual(missingSvgBindings(bindings), []);
+  assert.deepEqual(missingSvgBindings([]), []);
+  const old = bindings.filter((b) => !["repetitionPenalty", "noRepeatNgramSize"].includes(b.key));
+  const extra = missingSvgBindings(old);
+  const converter = graph[extra[0].nodeId];
+  graph.other = structuredClone(converter);
+  converter.inputs.no_repeat_ngram_size = ["custom", 0];
+  assert.deepEqual(inspectBindings(graph, extra), {
+    values: { repetitionPenalty: 1.2 },
+    blocked: { noRepeatNgramSize: "ノードから制御中" },
+  });
 });
