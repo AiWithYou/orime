@@ -1,11 +1,11 @@
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, HttpBody, to_bytes},
     extract::{
         DefaultBodyLimit, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{Request, StatusCode, header},
+    http::{HeaderMap, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -15,6 +15,7 @@ mod records;
 use futures_util::{SinkExt, StreamExt};
 use orime::{extension_list, local_request, valid_job_id, valid_upstream};
 use std::{
+    hash::{DefaultHasher, Hasher},
     path::Path,
     sync::{
         Arc,
@@ -62,6 +63,7 @@ async fn main() {
         deferred: performance::defer_start().await,
         shutting_down: AtomicBool::new(false),
         client: reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .build()
@@ -264,19 +266,33 @@ async fn persist_history(value: &serde_json::Value) {
             let path = format!("data/jobs/{id}.json");
             if let Ok(bytes) = tokio::fs::read(&path).await
                 && let Ok(mut record) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && record.is_object()
             {
-                record["status"] = serde_json::json!(orime::history_status(history));
+                let status = orime::history_status(history);
+                let mut changed = record["status"] != status
+                    || record.get("execution_status") != Some(&history["status"]);
                 for kind in ["images", "audio"] {
-                    let files = history["outputs"]
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|o| o.values())
-                        .flat_map(|o| o[kind].as_array().into_iter().flatten())
-                        .filter(|i| i["type"] == "output" || i["type"] == "temp")
-                        .cloned()
-                        .collect();
-                    record[kind] = serde_json::Value::Array(files);
+                    let files = || {
+                        history["outputs"]
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|o| o.values())
+                            .flat_map(|o| o[kind].as_array().into_iter().flatten())
+                            .filter(|i| i["type"] == "output" || i["type"] == "temp")
+                    };
+                    if record[kind]
+                        .as_array()
+                        .is_some_and(|old| old.iter().eq(files()))
+                    {
+                        continue;
+                    }
+                    record[kind] = serde_json::Value::Array(files().cloned().collect());
+                    changed = true;
                 }
+                if !changed {
+                    continue;
+                }
+                record["status"] = status.into();
                 record["execution_status"] = history["status"].clone();
                 let _ = atomic_write(&path, &serde_json::to_vec(&record).unwrap()).await;
             }
@@ -329,6 +345,18 @@ async fn record_cancel(s: &App, id: &str) -> std::io::Result<()> {
     )
     .await
 }
+const MAX_PROXY_BODY: usize = 64 * 1024 * 1024;
+
+fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+}
+
 async fn proxy(State(s): State<Arc<App>>, request: Request<Body>) -> Response {
     let (parts, body) = request.into_parts();
     let original = parts
@@ -338,27 +366,48 @@ async fn proxy(State(s): State<Arc<App>>, request: Request<Body>) -> Response {
         .unwrap_or("/");
     let mapped = orime::comfy_path(original);
     let path = mapped.as_str();
-    // Fixed loopback destination; never forward browser credentials or arbitrary Host.
-    let bytes = match to_bytes(body, 64 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-    };
-    let submitted = if parts.method == "POST" && matches!(path, "/prompt" | "/api/prompt") {
-        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-    } else {
-        None
-    };
-    let cancel_id = path
-        .split('?')
-        .next()
-        .and_then(|p| p.strip_prefix("/api/jobs/"))
+    let route = path.split('?').next().unwrap();
+    let prompt = parts.method == "POST" && matches!(route, "/prompt" | "/api/prompt");
+    let object_info = parts.method == "GET" && matches!(route, "/object_info" | "/api/object_info");
+    let cancel_id = route
+        .strip_prefix("/api/jobs/")
         .and_then(|p| p.strip_suffix("/cancel"))
         .filter(|id| parts.method == "POST" && valid_job_id(id));
+    // Fixed loopback destination; never forward browser credentials or arbitrary Host.
     let mut req = s
         .client
         .request(parts.method, format!("{}{path}", s.upstream))
-        .timeout(Duration::from_secs(120))
-        .body(bytes);
+        .timeout(Duration::from_secs(120));
+    let mut submitted = None;
+    let mut overflow = None;
+    if body.size_hint().lower() > MAX_PROXY_BODY as u64 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    if prompt {
+        let Ok(bytes) = to_bytes(body, MAX_PROXY_BODY).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        submitted = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+        req = req.body(bytes);
+    } else if !body.is_end_stream() {
+        if let Some(len) = body.size_hint().exact() {
+            req = req.header(header::CONTENT_LENGTH, len);
+        }
+        // reqwest wraps stream errors as transport errors. Keep a separate
+        // signal so an oversized chunked upload still returns 413, not 502.
+        let exceeded = Arc::new(AtomicBool::new(false));
+        overflow = Some(exceeded.clone());
+        let mut remaining = MAX_PROXY_BODY;
+        let stream = body.into_data_stream().map(move |chunk| {
+            let bytes = chunk?;
+            remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                exceeded.store(true, Ordering::Relaxed);
+                axum::Error::new("proxy body too large")
+            })?;
+            Ok::<_, axum::Error>(bytes)
+        });
+        req = req.body(reqwest::Body::wrap_stream(stream));
+    }
     for name in [
         header::CONTENT_TYPE,
         header::ACCEPT,
@@ -369,7 +418,11 @@ async fn proxy(State(s): State<Arc<App>>, request: Request<Body>) -> Response {
             req = req.header(name, v);
         }
     }
-    let response = match req.send().await {
+    let result = req.send().await;
+    if overflow.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let response = match result {
         Ok(r) => r,
         Err(e) => {
             return (
@@ -440,6 +493,22 @@ async fn proxy(State(s): State<Arc<App>>, request: Request<Body>) -> Response {
         if let Some(v) = response.headers().get(&name) {
             builder = builder.header(name, v);
         }
+    }
+    if object_info && status == StatusCode::OK {
+        let Ok(bytes) = response.bytes().await else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let mut hash = DefaultHasher::new();
+        hash.write(&bytes);
+        let etag = format!("\"{:016x}\"", hash.finish());
+        builder = builder.header(header::ETAG, &etag);
+        if matches_etag(&parts.headers, &etag) {
+            return builder
+                .status(StatusCode::NOT_MODIFIED)
+                .body(Body::empty())
+                .unwrap();
+        }
+        return builder.body(Body::from(bytes)).unwrap();
     }
     builder
         .body(Body::from_stream(response.bytes_stream()))
